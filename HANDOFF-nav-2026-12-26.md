@@ -131,3 +131,21 @@
 - 成功时输出原始验证命令输出
 - 未经同意不改已确认的设计
 - CarPlay 面板不改动（除已约定的）
+
+---
+
+## 9. CarPlay 触摸/低延迟与关键帧同步优化（2026-12-26 晚，已烧录验证）
+
+### 触摸链路（5 个根因）
+1. **幻影第二指**：`board_touch_read()` 入口 `memset(out,0,max_points*sizeof)`；`video_touch_task` 只读 `pts[1]` 并每次清零；空闲 HID slot 用不同 contact id。
+2. **TCP/加密竞态/逐包编码**：event socket 与控制 socket 开 `TCP_NODELAY` + `SO_SNDTIMEO=20ms`；`ev_busy` 改 `s_ev_mtx` 互斥锁 + 静态 `s_ev_plain/s_ev_sealed`；预编码 `hidSendReport` bplist 模板，每次只改 12 字节 report；release 只发一次。
+3. **漏发 release + 低优先级轮询**：切页/顶栏/离开 CarPlay 前强制 `touch_up`；`touch_poll` prio 8、core 1、5 ms `vTaskDelayUntil`；去掉逐包 UART 日志，只输出手势结束统计 `touch: gesture ...`。
+4. **点击被识别为滑动（回归 bug）**：保持宽限/最短按住期间无原始报点时，`raw_lx/raw_ly=0` 仍被拿去算 HID 坐标，发出 `(0,0)` 假移动。修复：`cur_x = raw_down ? touch_hid_x(raw_lx) : last_x`（y 同理），位移与拖动手势只在 `raw_down` 时判定；`TOUCH_DRAG_SLOP=8` HID px、`TOUCH_DRAG_SLOP_US=180000`。`/tmp/touch_final.log`：点击 `max_disp=0 drag=0 mv=0`，滑动 `max_disp=12~17 drag=1 mv=17~34`，`bad_jump=0`。
+5. **CPT 异常跳变保护**：`board_touch.c` 拦截 80 ms 内 >120 native px 跳变或零坐标毛刺（保留上次有效点），心跳带 `bad_jump` 计数。诊断用的原始帧环形缓冲已移除。
+
+### 视频队列与关键帧
+- `/info maxFPS: 30 → 20`（`tools/make_info_plist.py --w 640 --h 360 --fps 20`）；`STREAM_Q_DEPTH 32 → 8`，队头丢旧 AU（peek 保护 IDR）+ 超龄 160 ms 帧跳过；OpenH264 `ERROR_CON_FRAME_COPY` 掩盖偶发参考丢失。
+- `session_task` 100 ms 轮询 `carplay_video_needs_keyframe()`，350 ms 节流，60 s fallback。
+- **关键帧同步修复**：`carplay_video_set_display(true)` 设 `s_need_idr=true`，但 `video_stream_task` 的局部 `need_idr` 未同步 → 从桌面返回后每 400 ms 无限请求 IDR，解码从 28.7 ms/帧恶化到 60~88 ms/帧。修复：`video_stream_task` 每包开头 `if (s_need_idr) need_idr = true;`，保证下一个 IDR 重置解码器并清标志。
+- 实测：稳态约 20 fps（dec_avg≈28.7 ms、q≈0、0 重置）；连续动态交互约 13~16 fps（dec_avg 60~88 ms）。README 已同步此描述。
+- 当前未提交/未推送改动：`main/airplay/airplay_server.c`、`main/airplay/info_plist_data.h`、`main/board_touch.c`、`main/carplay_video.c`、`README.md`。
