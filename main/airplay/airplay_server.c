@@ -13,6 +13,7 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -21,6 +22,7 @@
 
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
+#include "lwip/tcp.h"
 
 #include "cp_bplist.h"
 #include "cp_crypto.h"
@@ -71,7 +73,7 @@ typedef struct {
     /* event + timing */
     int ev_listen, ev_sock, ntp_sock, keepalive_sock;
     ap_cipher_t ev;
-    volatile bool ev_busy;      /* guards ev.n_write + ev_sock write */
+    /* ev.n_write + ev_sock writes are serialised by s_ev_mtx (see below) */
     volatile uint32_t ev_cseq;  /* outgoing POST /command CSeq on the event channel */
     TaskHandle_t ev_task, ntp_task;
     /* screen */
@@ -109,6 +111,31 @@ static int s_listen = -1;
 static TaskHandle_t s_listen_task;
 static ap_session_t *s_current, *s_active;
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+/* Serialises ChaCha20 write counter and byte order on the encrypted event
+ * socket. Replaces the old non-atomic `ev_busy` spin flag (two cores could
+ * both pass the check and interleave sealed frames / nonces). Static plain and
+ * sealed buffers avoid malloc/free on every touch point. */
+static SemaphoreHandle_t s_ev_mtx;
+static uint8_t s_ev_plain[1536];
+static uint8_t s_ev_sealed[1800];
+
+static bool ev_lock(int timeout_ms)
+{
+    SemaphoreHandle_t m = s_ev_mtx;
+    if (!m) {
+        taskENTER_CRITICAL(&s_lock);
+        if (!s_ev_mtx) s_ev_mtx = xSemaphoreCreateMutex();
+        m = s_ev_mtx;
+        taskEXIT_CRITICAL(&s_lock);
+        if (!m) return false;
+    }
+    return xSemaphoreTake(m, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
+}
+
+static void ev_unlock(void)
+{
+    if (s_ev_mtx) xSemaphoreGive(s_ev_mtx);
+}
 
 static uint8_t s_seed[32], s_public[32], s_secret[64];
 static char s_pub_hex[65], s_device_id[40];
@@ -238,6 +265,25 @@ static uint8_t *seal_frames(ap_cipher_t *c, const uint8_t *in, unsigned n, unsig
     unsigned frames = n ? (n + FRAME_MAX - 1) / FRAME_MAX : 1;
     uint8_t *out = (uint8_t *)malloc(n + frames * 18);
     if (!out) return NULL;
+    unsigned off = 0, at = 0;
+    do {
+        uint8_t nonce[12];
+        unsigned k = n - off > FRAME_MAX ? FRAME_MAX : n - off;
+        put16le(out + at, (uint16_t)k);
+        nonce_counter(nonce, c->n_write++);
+        aead_seal(c->key_write, nonce, out + at, 2, in + off, k, out + at + 2);
+        at += 2 + k + 16;
+        off += k;
+    } while (off < n);
+    *out_n = at;
+    return out;
+}
+
+static uint8_t *seal_frames_into(ap_cipher_t *c, const uint8_t *in, unsigned n,
+                                 uint8_t *out, unsigned out_cap, unsigned *out_n)
+{
+    unsigned frames = n ? (n + FRAME_MAX - 1) / FRAME_MAX : 1;
+    if ((size_t)n + (size_t)frames * 18 > out_cap) return NULL;
     unsigned off = 0, at = 0;
     do {
         uint8_t nonce[12];
@@ -909,40 +955,89 @@ static void screen_task(void *arg)
 
 /* ---------------- event + timing connections ---------------- */
 
-/* Send one POST /command on the encrypted event channel. `body` is the raw
- * bplist payload. Same framing as request_keyframe(): the iPhone only honours
- * POST /command on the event socket (Events-Write-Encryption-Key), not on the
- * control channel. ev_busy serialises the ChaCha20 counter + socket with
- * event_task (which also sends its 200 answers there). */
-static bool event_command(ap_session_t *s, const uint8_t *body, unsigned body_n)
+static ap_session_t *current_session(void);
+
+/* Send one POST /command on the encrypted event channel. Serialised by
+ * s_ev_mtx (never ev_busy spin): nonce order == TCP byte order. Buffers are
+ * static so touch reports cost zero heap allocations and zero bplist encode. */
+static bool ev_send_body(ap_session_t *s, const uint8_t *body, unsigned body_n, int lock_timeout_ms)
 {
-    if (!s || !body || !body_n) return false;
+    if (!s || !body || !body_n || s->closing) return false;
+    uint32_t cseq = __atomic_add_fetch(&s->ev_cseq, 1, __ATOMIC_RELAXED);
     char hdr[160];
-    uint32_t cseq = ++s->ev_cseq;
     int hn = snprintf(hdr, sizeof(hdr),
                       "POST /command RTSP/1.0\r\n"
                       "Content-Type: application/x-apple-binary-plist\r\n"
                       "Content-Length: %u\r\n"
                       "CSeq: %u\r\n\r\n", body_n, (unsigned)cseq);
-    if (hn <= 0 || hn >= (int)sizeof(hdr)) return false;
-    unsigned total = (unsigned)hn + body_n;
-    uint8_t *plain = (uint8_t *)malloc(total);
-    if (!plain) return false;
-    memcpy(plain, hdr, (size_t)hn);
-    memcpy(plain + hn, body, body_n);
-    if (s->ev_sock < 0) { free(plain); return false; }
-    while (s->ev_busy) vTaskDelay(1);
-    s->ev_busy = true;
+    if (hn <= 0 || (unsigned)hn + body_n > sizeof(s_ev_plain)) return false;
+    if (!ev_lock(lock_timeout_ms)) return false;
     bool ok = false;
-    unsigned sn = 0;
-    uint8_t *sealed = seal_frames(&s->ev, plain, total, &sn);
-    if (sealed) {
-        ok = send_all(s->ev_sock, sealed, sn) == 0;
-        free(sealed);
+    if (s->ev_sock >= 0 && !s->closing) {
+        memcpy(s_ev_plain, hdr, (size_t)hn);
+        memcpy(s_ev_plain + hn, body, body_n);
+        unsigned sn = 0;
+        uint8_t *sealed = seal_frames_into(&s->ev, s_ev_plain, (unsigned)hn + body_n,
+                                           s_ev_sealed, sizeof(s_ev_sealed), &sn);
+        if (sealed) ok = (send_all(s->ev_sock, sealed, sn) == 0);
     }
-    s->ev_busy = false;
-    free(plain);
+    ev_unlock();
     return ok;
+}
+
+static bool event_command(ap_session_t *s, const uint8_t *body, unsigned body_n)
+{
+    return ev_send_body(s, body, body_n, 40);
+}
+
+/* Pre-encoded bplist template for hidSendReport(uuid="2a2a2a2a") with a fixed
+ * 12-byte hidReport. Only the 12 report bytes are patched per touch point,
+ * eliminating ~10 small mallocs and bplist tree construction per report. */
+static uint8_t s_touch_tpl[256];
+static unsigned s_touch_tpl_len, s_touch_tpl_off;
+static bool s_touch_tpl_ready;
+
+static void touch_tpl_init_once(void)
+{
+    if (s_touch_tpl_ready) return;
+    static const uint8_t marker[12] = {0xD0, 0x5A, 0xC3, 0x5A, 0x11, 0x22,
+                                       0x33, 0x44, 0x55, 0x66, 0x77, 0x88};
+    struct bp *d = bp_dict();
+    if (!d) return;
+    bp_set(d, "type", bp_str("hidSendReport"));
+    bp_set(d, "uuid", bp_str("2a2a2a2a"));
+    bp_set(d, "hidReport", bp_data(marker, sizeof(marker)));
+    unsigned bn = 0;
+    uint8_t *body = bp_encode(d, &bn);
+    bp_free(d);
+    if (body && bn <= sizeof(s_touch_tpl)) {
+        for (unsigned i = 0; i + sizeof(marker) <= bn; i++) {
+            if (memcmp(body + i, marker, sizeof(marker)) == 0) {
+                memcpy(s_touch_tpl, body, bn);
+                s_touch_tpl_len = bn;
+                s_touch_tpl_off = i;
+                s_touch_tpl_ready = true;
+                break;
+            }
+        }
+    }
+    free(body);
+}
+
+static bool send_touch_report(const uint8_t *report, size_t rlen)
+{
+    ap_session_t *s = current_session();
+    if (!s || s->closing || s->ev_sock < 0) return false;
+    touch_tpl_init_once();
+    if (s_touch_tpl_ready && rlen == AIRPLAY_TOUCH_SLOTS * 6) {
+        uint8_t body[256];
+        if (s_touch_tpl_len <= sizeof(body)) {
+            memcpy(body, s_touch_tpl, s_touch_tpl_len);
+            memcpy(body + s_touch_tpl_off, report, rlen);
+            return ev_send_body(s, body, s_touch_tpl_len, 25);
+        }
+    }
+    return airplay_server_send_hid("2a2a2a2a", report, rlen);
 }
 
 static ap_session_t *current_session(void)
@@ -976,31 +1071,32 @@ bool airplay_server_send_touch(uint8_t id, const uint16_t *x, const uint16_t *y,
     if (!x || !y || slots < 0) return false;
     uint8_t report[AIRPLAY_TOUCH_SLOTS * 6];
     memset(report, 0, sizeof(report));
-    report[6] = 1;                      /* idle second slot keeps its index, no contact */
+    report[0] = id;
+    report[6] = (id == 1) ? 2 : 1;
     for (int i = 0; i < slots && i < AIRPLAY_TOUCH_SLOTS; i++) {
         uint8_t *r = report + i * 6;
-        r[0] = (uint8_t)(id + i);
+        r[0] = (i == 0) ? id : ((id == 1) ? 2 : 1);
         r[1] = 1;
         r[2] = (uint8_t)(x[i] & 0xff);
         r[3] = (uint8_t)(x[i] >> 8);
         r[4] = (uint8_t)(y[i] & 0xff);
         r[5] = (uint8_t)(y[i] >> 8);
     }
-    return airplay_server_send_hid("2a2a2a2a", report, sizeof(report));
+    return send_touch_report(report, sizeof(report));
 }
 
 bool airplay_server_send_touch_up(uint8_t id, uint16_t x, uint16_t y)
 {
     uint8_t report[AIRPLAY_TOUCH_SLOTS * 6];
     memset(report, 0, sizeof(report));
-    report[6] = 1;                      /* idle second slot keeps its index, no contact */
-    report[0] = id;                     /* same id as the contact being released */
-    report[1] = 0;                      /* tip switch: no contact */
+    report[6] = (id == 1) ? 2 : 1;  /* idle second slot, distinct id, tip=0 */
+    report[0] = id;                 /* same contact id being released */
+    report[1] = 0;                  /* tip switch: no contact */
     report[2] = (uint8_t)(x & 0xff);
     report[3] = (uint8_t)(x >> 8);
     report[4] = (uint8_t)(y & 0xff);
     report[5] = (uint8_t)(y >> 8);
-    return airplay_server_send_hid("2a2a2a2a", report, sizeof(report));
+    return send_touch_report(report, sizeof(report));
 }
 
 static void event_task(void *arg)
@@ -1009,6 +1105,12 @@ static void event_task(void *arg)
     int c = accept_timeout(s->ev_listen, 1000);
     while (c < 0 && s_running && !s->closing) c = accept_timeout(s->ev_listen, 1000);
     if (c < 0) { vTaskDelete(NULL); return; }
+    {
+        int one = 1;
+        setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        struct timeval snd_tv = { .tv_sec = 0, .tv_usec = 20000 };  /* 20 ms max send block */
+        setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+    }
     s->ev_sock = c;
     hkdf512(s->shared, 32, "Events-Salt", "Events-Write-Encryption-Key", s->ev.key_write, 32);
     hkdf512(s->shared, 32, "Events-Salt", "Events-Read-Encryption-Key", s->ev.key_read, 32);
@@ -1052,13 +1154,15 @@ static void event_task(void *arg)
                 unsigned wn = 0;
                 uint8_t *wire = build_response(&q, &a, &wn);
                 if (wire) {
-                    while (s->ev_busy) vTaskDelay(1);
-                    s->ev_busy = true;
-                    unsigned sn = 0;
-                    uint8_t *sealed = seal_frames(&s->ev, wire, wn, &sn);
-                    if (sealed) send_all(c, sealed, sn);
-                    free(sealed);
-                    s->ev_busy = false;
+                    if (ev_lock(50)) {
+                        if (s->ev_sock >= 0 && !s->closing) {
+                            unsigned sn = 0;
+                            uint8_t *sealed = seal_frames_into(&s->ev, wire, wn,
+                                                               s_ev_sealed, sizeof(s_ev_sealed), &sn);
+                            if (sealed) send_all(c, sealed, sn);
+                        }
+                        ev_unlock();
+                    }
                     free(wire);
                 }
             } else {
@@ -1301,6 +1405,7 @@ static void session_end(ap_session_t *s)
  * emits only one IDR per session unless asked. */
 static void request_keyframe(ap_session_t *s, uint32_t *cseq)
 {
+    (void)cseq;
     static const uint8_t kf_plist[65] = {
         0x62, 0x70, 0x6c, 0x69, 0x73, 0x74, 0x30, 0x30, 0xd1, 0x01, 0x02, 0x54, 0x74, 0x79, 0x70, 0x65,
         0x5d, 0x66, 0x6f, 0x72, 0x63, 0x65, 0x4b, 0x65, 0x79, 0x46, 0x72, 0x61, 0x6d, 0x65, 0x08, 0x0b,
@@ -1308,31 +1413,9 @@ static void request_keyframe(ap_session_t *s, uint32_t *cseq)
         0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x1e
     };
-    char hdr[160];
-    int hn = snprintf(hdr, sizeof(hdr),
-                      "POST /command RTSP/1.0\r\n"
-                      "Content-Type: application/x-apple-binary-plist\r\n"
-                      "Content-Length: %u\r\n"
-                      "CSeq: %u\r\n\r\n", (unsigned)sizeof(kf_plist), (unsigned)++*cseq);
-    if (hn <= 0) return;
-    uint8_t plain[256];
-    memcpy(plain, hdr, (size_t)hn);
-    memcpy(plain + hn, kf_plist, sizeof(kf_plist));
-    /* The iPhone only honours POST /command (forceKeyFrame) on the encrypted
-     * EVENT channel (Events-Write-Encryption-Key), not on the control channel.
-     * cp4x's airplay_control_port is attached to the event port for the same
-     * reason: sending it on the control socket is silently ignored. */
-    if (s->ev_sock < 0) return;
-    while (s->ev_busy) vTaskDelay(1);
-    s->ev_busy = true;
-    unsigned sn = 0;
-    uint8_t *sealed = seal_frames(&s->ev, plain, (unsigned)hn + sizeof(kf_plist), &sn);
-    if (sealed) {
-        send_all(s->ev_sock, sealed, sn);
-        free(sealed);
+    if (ev_send_body(s, kf_plist, sizeof(kf_plist), 30)) {
         ESP_LOGI(TAG, "requested keyframe from iPhone");
     }
-    s->ev_busy = false;
 }
 
 static void session_task(void *arg)
@@ -1349,7 +1432,10 @@ static void session_task(void *arg)
         }
         unsigned cap = s->encrypted ? RAW_CAP : PLAIN_CAP;
         uint8_t *dst = s->encrypted ? s->raw + s->rn : s->plain + s->pn;
-        int r = recv_timeout(s->sock, dst, cap - (s->encrypted ? s->rn : s->pn), 1000);
+        /* 100 ms recv timeout (was 1000 ms): s_need_idr raised by a stream-queue
+         * catch-up or decode error is serviced within ~100 ms instead of waiting
+         * up to 1-2 s for a feedback interval to elapse. */
+        int r = recv_timeout(s->sock, dst, cap - (s->encrypted ? s->rn : s->pn), 100);
         if (r == 0) {
             /* Only ask for a keyframe when the decoder actually needs one (it
              * drops P-frames until the next IDR). A long slow fallback (60 s,
@@ -1362,7 +1448,11 @@ static void session_task(void *arg)
                 bool need = carplay_video_needs_keyframe();
                 bool fallback = last_kf_tick &&
                     (uint32_t)(now - last_kf_tick) > pdMS_TO_TICKS(60000);
-                if (need || !last_kf_tick || fallback) {
+                /* Space repeated keyframe requests >=350 ms apart so a decoder
+                 * still waiting for an IDR does not trigger an IDR burst storm. */
+                bool spacing_ok = !last_kf_tick ||
+                    (uint32_t)(now - last_kf_tick) >= pdMS_TO_TICKS(350);
+                if ((need || !last_kf_tick || fallback) && spacing_ok) {
                     last_kf_tick = now;
                     request_keyframe(s, &cseq);
                 }
@@ -1422,6 +1512,10 @@ static void listen_task(void *arg)
         }
         ap_session_t *s = (ap_session_t *)heap_caps_calloc(1, sizeof(ap_session_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!s) { close(c); continue; }
+        {
+            int one = 1;
+            setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        }
         s->sock = c;
         s->ev_listen = s->ev_sock = s->ntp_sock = s->keepalive_sock = s->screen_listen = -1;
         s->raw = (uint8_t *)heap_caps_malloc(RAW_CAP, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);

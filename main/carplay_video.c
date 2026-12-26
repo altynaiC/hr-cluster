@@ -854,13 +854,19 @@ esp_err_t carplay_video_test_start(void)
 
 /* ---------------- AirPlay screen stream mode ---------------- */
 
-/* Deep enough to hold a whole iPhone burst (~27-30 AUs after a keyframe or
- * screen change) so no P-frame from the reference chain is dropped. Excess
- * decoded frames are dropped downstream at the I420/render stage instead of
- * corrupting H.264 reference prediction. */
-#define STREAM_Q_DEPTH 32
+/* Bounded low-latency queue: /info advertises 20 fps while CABAC reconstruction
+ * under heavy motion runs ~10-13 fps. Keeping a 32-AU queue let 1 second of
+ * stale frames build up before OpenH264 ever saw them (touch felt "不跟手" even
+ * though HID reports were <0.4 ms). Cap the queue at 8 and evict the OLDEST
+ * queued AU when full; OpenH264's ERROR_CON_FRAME_COPY conceals an occasional
+ * dsRefLost by repeating the last reference frame, and only asks for a fresh
+ * IDR if >6 consecutive reference losses occur. The render stage also drops
+ * stale I420 slots, so the picture always tracks the newest decodable frame. */
+#define STREAM_Q_DEPTH 8
+#define STREAM_KEEP_QUEUED 2
+#define STREAM_MAX_AGE_US  160000
 static QueueHandle_t s_q_stream;
-static uint32_t s_feed_ok, s_feed_drop;   /* diagnostics */
+static uint32_t s_feed_ok, s_feed_drop, s_evict;   /* diagnostics */
 static uint32_t s_drop_idr;               /* packets dropped while waiting for an IDR */
 static volatile bool s_need_idr;          /* decoder is waiting for an IDR */
 static volatile bool s_force_resync;      /* input overflow: resync on next IDR */
@@ -873,6 +879,7 @@ bool carplay_video_needs_keyframe(void)
 typedef struct {
     uint8_t *data;
     size_t len;
+    int64_t feed_us;      /* enqueue timestamp for queue-latency measurement */
 } stream_pkt_t;
 
 void carplay_video_feed(const uint8_t *annexb, size_t len)
@@ -881,14 +888,21 @@ void carplay_video_feed(const uint8_t *annexb, size_t len)
     uint8_t *buf = (uint8_t *)heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!buf) return;
     memcpy(buf, annexb, len);
-    stream_pkt_t pkt = { .data = buf, .len = len };
+    stream_pkt_t pkt = { .data = buf, .len = len, .feed_us = esp_timer_get_time() };
     if (xQueueSend(s_q_stream, &pkt, 0) != pdTRUE) {
-        /* Full: NEVER evict an older queued packet (that drops a reference P-frame
-         * mid-GOP and causes reference-mismatch smearing until the next IDR).
-         * Drop only this incoming AU and trigger a clean IDR resync instead. */
+        /* Queue full: evict the OLDEST queued AU (never a fresh input frame)
+         * so the decoder stays on live frames. Concealment handles the single
+         * reference gap; no decoder reset / IDR burst storm. */
+        stream_pkt_t stale;
+        if (xQueueReceive(s_q_stream, &stale, 0) == pdTRUE) {
+            free(stale.data);
+            s_evict++;
+            if (xQueueSend(s_q_stream, &pkt, 0) == pdTRUE) {
+                s_feed_ok++;
+                return;
+            }
+        }
         s_feed_drop++;
-        s_need_idr = true;
-        s_force_resync = true;
         free(pkt.data);
     } else {
         s_feed_ok++;
@@ -958,6 +972,7 @@ static void video_stream_task(void *arg)
     cp_decoder_set_sink(dec, stream_sink, NULL);
     ESP_LOGI(TAG, "OpenH264 decoder ready");
     uint32_t frames = 0, errors = 0, resets = 0, pts = 0, dec_us_acc = 0, dec_pkts = 0, pendings = 0;
+    uint32_t trimmed = 0, max_q = 0;
     uint32_t rf_prev = 0;   /* frames at the previous report, for the per-frame cost */
     int64_t t_report = esp_timer_get_time();
     /* After a decode error the decoder's reference state is broken and, worse,
@@ -974,12 +989,15 @@ static void video_stream_task(void *arg)
         if (_now - t_report >= 1000000) { \
             unsigned pd=0,du=0,pu=0,pc=0,dc=0,rw=0; \
             cp_decoder_get_timing(&pd,&du,&pu,&pc,&dc,&rw); \
-            ESP_LOGI(TAG, "stream frames=%u err=%u pend=%u resets=%u dec_avg_us=%u feed_ok=%u feed_drop=%u heap_int=%u psram_free=%u", \
+            ESP_LOGI(TAG, "stream frames=%u err=%u pend=%u resets=%u trim=%u evict=%u dec_avg_us=%u feed_ok=%u feed_drop=%u q=%u max_q=%u heap_int=%u psram_free=%u", \
                      (unsigned)frames, (unsigned)errors, (unsigned)pendings, (unsigned)resets, \
+                     (unsigned)trimmed, (unsigned)s_evict, \
                      dec_pkts ? (unsigned)(dec_us_acc / dec_pkts) : 0u, \
                      (unsigned)s_feed_ok, (unsigned)s_feed_drop, \
+                     (unsigned)uxQueueMessagesWaiting(s_q_stream), (unsigned)max_q, \
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), \
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM)); \
+            max_q = (unsigned)uxQueueMessagesWaiting(s_q_stream); \
             ESP_LOGI(TAG, "  timing pkt=%u param_drain=%u decode=%u post=%u pchg=%u drop_idr=%u recon_wait=%u", \
                      (unsigned)dec_pkts, pd, du, pu, pc, (unsigned)s_drop_idr, rw); \
             unsigned d2=0, fl=0; cp_decoder_get_tail_timing(&d2,&fl); \
@@ -998,8 +1016,46 @@ static void video_stream_task(void *arg)
     while (1) {
         stream_pkt_t pkt;
         if (xQueueReceive(s_q_stream, &pkt, portMAX_DELAY) != pdTRUE) continue;
+        /* s_need_idr is also set by carplay_video_set_display(true) when the
+         * user comes back from the launcher. Sync it into the local state so
+         * the next IDR actually resets the decoder and clears the flag;
+         * otherwise session_task() keeps asking for an IDR every 350 ms
+         * forever, flooding the decoder with expensive IDRs and dropping
+         * fps from ~20 to ~13. */
+        if (s_need_idr) need_idr = true;
         size_t pkt_len = pkt.len;
         bool is_idr = annexb_has_idr(pkt.data, pkt_len);
+        unsigned q_now = (unsigned)uxQueueMessagesWaiting(s_q_stream);
+        if (q_now > max_q) max_q = q_now;
+        int64_t q_age_us = esp_timer_get_time() - pkt.feed_us;
+        /* Drop stale queued AUs instead of resetting the decoder at an IDR:
+         * IDR resync made iPhone dump a 27-frame burst that refilled the queue
+         * and caused a reset every ~1.5 s. Trimming the head keeps pre-decode
+         * backlog <= STREAM_KEEP_QUEUED AUs (~100 ms) and lets EC concealment
+         * ride out occasional reference gaps. */
+        if (!is_idr && (q_now >= STREAM_KEEP_QUEUED + 1 || q_age_us > STREAM_MAX_AGE_US)) {
+            unsigned to_drop = q_now > STREAM_KEEP_QUEUED ? q_now - STREAM_KEEP_QUEUED : 0;
+            while (to_drop--) {
+                stream_pkt_t peek;
+                if (xQueuePeek(s_q_stream, &peek, 0) != pdTRUE) break;
+                /* Keep an IDR if it is the oldest queued frame: it is a clean
+                 * refresh point for the decoder. */
+                if (annexb_has_idr(peek.data, peek.len)) break;
+                stream_pkt_t stale;
+                if (xQueueReceive(s_q_stream, &stale, 0) != pdTRUE) break;
+                free(stale.data);
+                trimmed++;
+            }
+            if (q_age_us > STREAM_MAX_AGE_US * 2) {
+                /* This AU itself is >320 ms old: skip it and decode newer AUs. */
+                free(pkt.data);
+                pkt.data = NULL;
+                pkt_len = 0;
+                trimmed++;
+                STREAM_REPORT();
+                continue;
+            }
+        }
         if (s_force_resync) {
             if (!is_idr) {
                 need_idr = true;
@@ -1152,32 +1208,17 @@ esp_err_t carplay_video_blit_rgb888(const uint8_t *rgb, int w, int h)
  * A minimum interval only gates redundant reports: a real move is sent at
  * once so a CarPlay swipe tracks the finger without an artificial queue
  * delay. */
-#define TOUCH_HID_MIN_INTERVAL_US 8000
-/* A held finger is allowed this long between controller reports before the
- * contact is reported as released. Was 120 ms (absorbed the occasional dropped
- * report but also delayed every fast release by up to 120 ms -> "慢半拍" on
- * quick taps). 40 ms still covers the rare single dropped CPT report at the
- * 60 Hz sample rate while releasing immediately on a real lift. */
-#define TOUCH_HOLD_GRACE_US 40000
-/* Shortest time a contact stays reported as down; the iPhone drops contacts
- * shorter than a few tens of milliseconds. Was 80 ms (forced a noticeable
- * "慢半拍" on quick taps); 40 ms still clears the iPhone's filter while
- * letting a real tap release the moment the finger lifts. */
-#define TOUCH_MIN_CONTACT_US 40000
-/* Deadzone in HID px (out of 640x360): the CPT controller still jitters
- * +/-1..2 native px after the board_touch.c EMA filter. Movement smaller than
- * this is treated as "no change" so the event channel is not flooded with
- * sub-pixel noise, while any real drag reports immediately. */
-#define TOUCH_MOVE_DEADZONE 2
-/* The iPhone renders the CarPlay UI at the display size advertised in /info
- * (INFO_PLIST_DATA, generated by tools/make_info_plist.py). Touch coordinates
- * in the hidSendReport must be in that space, not the panel's logical 854x480,
- * and the HID descriptor's logical maxima must match it too - a mismatch makes
- * the iPhone answer GET /info and then TEARDOWN the session. */
-#define TOUCH_HID_W 640
-#define TOUCH_HID_H 360
-/* Scale a logical (854x480) panel coordinate to the /info display space,
- * through the picture rect: taps in the black bars clamp to the picture edge. */
+#define TOUCH_MIN_CONTACT_US    30000   /* min down->up interval (30 ms) */
+#define TOUCH_HOLD_GRACE_US     25000   /* bridge 1-2 dropped CPT samples on hold */
+#define TOUCH_MOVE_DEADZONE     2       /* HID px (of 640x360) jitter deadzone */
+#define TOUCH_DRAG_SLOP         8       /* HID px before a tap can become a drag */
+#define TOUCH_DRAG_SLOP_US      180000  /* long press (>180ms) enables drag tracking */
+#define TOUCH_MOVE_INTERVAL_US  8000    /* cap drag reports to <=125 Hz; down/up immediate */
+#define TOUCH_POLL_MS           5
+/* /info display space: must match tools/make_info_plist.py --w/--h. */
+#define TOUCH_HID_W             640
+#define TOUCH_HID_H             360
+
 static inline uint16_t touch_hid_x(uint16_t lx)
 {
     int rel = (int)lx - s_img_x0;
@@ -1194,6 +1235,7 @@ static inline uint16_t touch_hid_y(uint16_t ly)
     uint32_t v = (uint32_t)rel * TOUCH_HID_H / (uint32_t)(s_img_h > 0 ? s_img_h : 1);
     return (uint16_t)(v < TOUCH_HID_H ? v : TOUCH_HID_H - 1);
 }
+
 static void video_touch_task(void *arg)
 {
     (void)arg;
@@ -1202,174 +1244,192 @@ static void video_touch_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
-    ESP_LOGI(TAG, "touch: polling started (logical %dx%d picture %dx%d at (%d,%d) -> hid %dx%d)",
-             LCD_H_RES, LCD_V_RES, s_img_w, s_img_h, s_img_x0, s_img_y0, TOUCH_HID_W, TOUCH_HID_H);
-    board_touch_point_t pts[5];
-    bool was_down = false;
-    uint16_t last_x[AIRPLAY_TOUCH_SLOTS] = {0}, last_y[AIRPLAY_TOUCH_SLOTS] = {0};
-    int last_n = 0;
-    uint8_t s_touch_id = 0;   /* contact id, bumped for every new contact */
-    int64_t last_send = 0;
-    int64_t last_diag = 0;
-    int64_t last_point_us = 0;
-    int64_t contact_start_us = 0;
-    while (1) {
-        int n = 0;
-        bool down = board_touch_read(pts, 5);
-        /* Desktop and heart-rate screens: the shell owns the panel, so the
-         * sample feeds LVGL's input device instead of the iPhone. */
-        if (!ui_shell_carplay_visible()) {
-            /* Keep the last point on release (like esp_lvgl_port's own touch
-             * driver) instead of jumping to (0,0), and hold short contacts for
-             * TOUCH_MIN_CONTACT_US: LVGL polls the input device from its own
-             * timer (~30 ms), so a 10-40 ms controller tap between two polls is
-             * missed completely -> user has to tap several times. */
-            const int64_t now_us = esp_timer_get_time();
-            static uint16_t desk_x = 0, desk_y = 0;
-            if (down) {
-                if (!was_down) contact_start_us = now_us;
-                desk_x = pts[0].x;
-                desk_y = pts[0].y;
-                last_point_us = now_us;
-            } else if (was_down && now_us - contact_start_us < TOUCH_MIN_CONTACT_US) {
-                down = true;
-            }
-            ui_shell_touch_feed(desk_x, desk_y, down);
-            ui_shell_service();
-            was_down = down;
-            last_n = 0;
-            vTaskDelay(pdMS_TO_TICKS(10));
-            continue;
-        }
-        /* The shell's status bar along the top is the way back to the desktop;
-         * those taps must not reach CarPlay's UI. */
-        if (down && pts[0].y < CARPLAY_STATUS_BAR_H) {
-            if (!was_down) ui_shell_show_launcher();
-            was_down = true;
-            vTaskDelay(pdMS_TO_TICKS(10));
-            continue;
-        }
-        if (down) {
-            for (int i = 0; i < 5; i++) {
-                if (pts[i].strength) n++;
-            }
-            /* Some controllers (CST816S) leave strength 0 for a valid point;
-             * trust the count when the driver reported points without a
-             * pressure byte. */
-            if (n == 0) n = 1;
-        }
-        if (n > AIRPLAY_TOUCH_SLOTS) n = AIRPLAY_TOUCH_SLOTS;
-        uint16_t x[AIRPLAY_TOUCH_SLOTS] = {0}, y[AIRPLAY_TOUCH_SLOTS] = {0};
-        for (int i = 0; i < n; i++) {
-            x[i] = touch_hid_x(pts[i].x);
-            y[i] = touch_hid_y(pts[i].y);
-        }
-        /* Hold grace: the CPT controller drops occasional reports while the
-         * finger is held still (the calibration marker flickered at up to
-         * 50 Hz). Releasing on a single missing report split one hold into
-         * down/up/down/up, so the iPhone saw the touch-down highlight but never
-         * a complete click. Keep the contact alive at its last position and
-         * only report the release once the controller has been quiet for
-         * TOUCH_HOLD_GRACE_US.
-         *
-         * Minimum contact time: the iPhone drops contacts shorter than a few
-         * tens of milliseconds, which is what the 20 ms poll produced for a
-         * quick tap (the user had to press noticeably longer). Every contact is
-         * therefore held for at least TOUCH_MIN_CONTACT_US before the release
-         * report goes out. */
+    ESP_LOGI(TAG, "touch: low-latency polling started (5ms, prio 8, picture %dx%d at (%d,%d) -> hid %dx%d)",
+             s_img_w, s_img_h, s_img_x0, s_img_y0, TOUCH_HID_W, TOUCH_HID_H);
+
+    board_touch_point_t pts[1];
+    uint16_t last_x = 0, last_y = 0;   /* last position sent to iPhone */
+    uint16_t down_x = 0, down_y = 0;   /* touch-down position (tap anchor) */
+    uint16_t max_disp = 0;             /* max displacement from down in this gesture */
+    bool drag_mode = false;            /* false until touch slop is exceeded */
+    bool last_sent_down = false;       /* is a contact currently reported down to iPhone? */
+    uint8_t touch_id = 0;
+    int64_t last_send_us = 0, last_raw_us = 0, contact_start_us = 0;
+    bool prev_down_flag = false;       /* raw edge flag for status bar / desktop */
+
+    /* Gesture + timing telemetry (no per-sample UART spam on the hot path). */
+    uint32_t n_sample = 0, n_mv = 0, n_grace = 0;
+    uint32_t send_us_sum = 0, send_us_max = 0, i2c_us_max = 0, loop_gap_max = 0;
+    int64_t prev_loop_us = esp_timer_get_time();
+    TickType_t last_wake = xTaskGetTickCount();
+
+    for (;;) {
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(TOUCH_POLL_MS));
         const int64_t now_us = esp_timer_get_time();
-        if (n > 0) {
-            if (last_n == 0) {
-                contact_start_us = now_us;
-                /* A new contact needs a different id from the one the iPhone
-                 * just saw released: it treats a re-used id as the same contact
-                 * continuing, so a fixed id made only the first tap of a
-                 * session work. The descriptor declares two contacts, so the id
-                 * must also stay within 1..2 - larger ids are dropped and input
-                 * dies after a couple of taps. Toggle 1/2, always in slot 0: a
-                 * contact in slot 1 alone is dropped as an invalid second
-                 * finger, which is what made every other tap disappear when the
-                 * slots were alternated instead. */
-                s_touch_id = (s_touch_id == 1) ? 2 : 1;
+        const uint32_t gap = (uint32_t)(now_us - prev_loop_us);
+        if (gap > loop_gap_max) loop_gap_max = gap;
+        prev_loop_us = now_us;
+
+        memset(pts, 0, sizeof(pts));
+        const int64_t ti0 = esp_timer_get_time();
+        bool raw_down = board_touch_read(pts, 1);   /* single-finger report; pts[1..] never exist */
+        uint32_t i2c_us = (uint32_t)(esp_timer_get_time() - ti0);
+        if (i2c_us > i2c_us_max) i2c_us_max = i2c_us;
+        uint16_t raw_lx = raw_down ? pts[0].x : 0;
+        uint16_t raw_ly = raw_down ? pts[0].y : 0;
+        bool raw_strength = raw_down && pts[0].strength;
+        if (!raw_strength) raw_down = false;
+
+        /* Screens other than CarPlay: make sure iPhone never keeps an
+         * unreleased contact, then feed LVGL. */
+        if (!ui_shell_carplay_visible()) {
+            if (last_sent_down) {
+                airplay_server_send_touch_up(touch_id, last_x, last_y);
+                last_sent_down = false;
+                drag_mode = false;
             }
-            last_point_us = now_us;
-        } else if (was_down && ((now_us - last_point_us < TOUCH_HOLD_GRACE_US) ||
-                                (now_us - contact_start_us < TOUCH_MIN_CONTACT_US))) {
-            n = 1;
-            down = true;
-            x[0] = last_x[0];
-            y[0] = last_y[0];
+            static uint16_t desk_x = 0, desk_y = 0;
+            static int64_t desk_contact_us = 0;
+            bool desk_down = raw_down;
+            if (raw_down) {
+                if (!prev_down_flag) desk_contact_us = now_us;
+                desk_x = raw_lx;
+                desk_y = raw_ly;
+            } else if (prev_down_flag && (now_us - desk_contact_us) < TOUCH_MIN_CONTACT_US) {
+                desk_down = true;
+            }
+            ui_shell_touch_feed(desk_x, desk_y, desk_down);
+            ui_shell_service();
+            prev_down_flag = desk_down;
+            continue;
         }
-        bool changed = (n != last_n);
-        bool move_changed = false;   /* real drag step (>= deadzone), not just contact count */
-        if (!changed && n > 0 && last_n > 0) {
-            /* Movement below TOUCH_MOVE_DEADZONE HID px is controller noise,
-             * not a drag - suppress it so the event channel stays quiet but
-             * any real step goes out immediately (no min-interval wait). */
-            int dx = (int)x[0] - (int)last_x[0];
-            int dy = (int)y[0] - (int)last_y[0];
+
+        /* Top status bar: way back to launcher. Release any CarPlay contact
+         * FIRST (the old code continued without sending release -> stuck
+         * phantom finger on iPhone for the rest of the session). */
+        if (raw_down && raw_ly < CARPLAY_STATUS_BAR_H) {
+            if (last_sent_down) {
+                airplay_server_send_touch_up(touch_id, last_x, last_y);
+                last_sent_down = false;
+                drag_mode = false;
+            }
+            if (!prev_down_flag) ui_shell_show_launcher();
+            prev_down_flag = true;
+            continue;
+        }
+
+        /* When the controller has no fresh report (hold grace / min contact),
+         * keep the last sent position. Computing HID coords from raw_lx=0
+         * produced a bogus (0,0) jump on every tap -> iPhone saw a swipe. */
+        const uint16_t cur_x = raw_down ? touch_hid_x(raw_lx) : last_x;
+        const uint16_t cur_y = raw_down ? touch_hid_y(raw_ly) : last_y;
+        if (last_sent_down && raw_down && !drag_mode) {
+            unsigned ddx = cur_x > down_x ? (unsigned)(cur_x - down_x) : (unsigned)(down_x - cur_x);
+            unsigned ddy = cur_y > down_y ? (unsigned)(cur_y - down_y) : (unsigned)(down_y - cur_y);
+            unsigned disp = ddx > ddy ? ddx : ddy;
+            if (disp > max_disp) max_disp = (uint16_t)disp;
+        }
+        int eff_n = 0;
+        if (raw_down) {
+            eff_n = 1;
+            last_raw_us = now_us;
+        } else if (last_sent_down &&
+                   ((now_us - last_raw_us) < TOUCH_HOLD_GRACE_US ||
+                    (now_us - contact_start_us) < TOUCH_MIN_CONTACT_US)) {
+            eff_n = 1;
+            n_grace++;
+        }
+
+        if (eff_n > 0) n_sample++;
+
+        if (!last_sent_down && eff_n == 1) {
+            /* Touch-down: never throttled. */
+            touch_id = (touch_id == 1) ? 2 : 1;
+            contact_start_us = now_us;
+            down_x = cur_x; down_y = cur_y;
+            max_disp = 0;
+            drag_mode = false;
+            uint16_t tx[2] = { cur_x, 0 }, ty[2] = { cur_y, 0 };
+            int64_t ts0 = esp_timer_get_time();
+            bool ok = airplay_server_send_touch(touch_id, tx, ty, 1);
+            uint32_t dus = (uint32_t)(esp_timer_get_time() - ts0);
+            send_us_sum += dus;
+            if (dus > send_us_max) send_us_max = dus;
+            last_send_us = now_us;
+            if (ok) {
+                last_x = cur_x; last_y = cur_y;
+                last_sent_down = true;
+            }
+        } else if (last_sent_down && eff_n == 0) {
+            /* Release: TCP is reliable, send ONCE (was twice + 5 ms sleep). */
+            int64_t ts0 = esp_timer_get_time();
+            airplay_server_send_touch_up(touch_id, last_x, last_y);
+            uint32_t dus = (uint32_t)(esp_timer_get_time() - ts0);
+            send_us_sum += dus;
+            if (dus > send_us_max) send_us_max = dus;
+            last_send_us = now_us;
+            last_sent_down = false;
+
+            /* One compact summary line AFTER release is on the wire. */
+            ESP_LOGI(TAG, "touch: gesture dur=%lldms start=(%u,%u) max_disp=%u drag=%d mv=%u grace=%u i2c_max=%uus send_avg=%uus send_max=%uus loop_gap_max=%uus",
+                     (long long)((now_us - contact_start_us) / 1000),
+                     (unsigned)down_x, (unsigned)down_y, (unsigned)max_disp, (int)drag_mode,
+                     (unsigned)n_mv, (unsigned)n_grace, (unsigned)i2c_us_max,
+                     n_sample ? (unsigned)(send_us_sum / (n_mv + 2)) : 0u,
+                     (unsigned)send_us_max, (unsigned)loop_gap_max);
+            n_sample = n_mv = n_grace = 0;
+            send_us_sum = send_us_max = i2c_us_max = 0;
+            loop_gap_max = 0;
+            max_disp = 0;
+            drag_mode = false;
+        } else if (last_sent_down && eff_n == 1) {
+            if (!drag_mode && raw_down) {
+                unsigned ddx = cur_x > down_x ? (unsigned)(cur_x - down_x) : (unsigned)(down_x - cur_x);
+                unsigned ddy = cur_y > down_y ? (unsigned)(cur_y - down_y) : (unsigned)(down_y - cur_y);
+                unsigned disp = ddx > ddy ? ddx : ddy;
+                if (disp > max_disp) max_disp = (uint16_t)disp;
+                /* Touch slop: a tap's first-sample jitter (<8 HID px within
+                 * 180 ms) is NOT sent as a move, so release happens at the
+                 * down coordinate and iPhone can never mistake it for a swipe.
+                 * A real drag only waits ~8 px (~10 logical px) to start, then
+                 * tracks at full 125 Hz / 2 px deadzone. */
+                if (disp >= TOUCH_DRAG_SLOP || (now_us - contact_start_us) >= TOUCH_DRAG_SLOP_US) {
+                    drag_mode = true;
+                } else {
+                    prev_down_flag = raw_down;
+                    continue;
+                }
+            }
+            int dx = (int)cur_x - (int)last_x;
+            int dy = (int)cur_y - (int)last_y;
             if (dx < 0) dx = -dx;
             if (dy < 0) dy = -dy;
-            if (dx >= TOUCH_MOVE_DEADZONE || dy >= TOUCH_MOVE_DEADZONE) {
-                changed = true;
-                move_changed = true;
-            }
-        } else if (changed && n > 0) {
-            move_changed = true;
-        }
-        if (changed || (n > 0 && down != was_down)) {
-            int64_t now = esp_timer_get_time();
-            /* A genuine drag step goes out immediately; only re-reported
-             * noise/state repeats respect the 8 ms minimum interval. */
-            if (move_changed || now - last_send >= TOUCH_HID_MIN_INTERVAL_US) {
-                last_send = now;
-                bool sent;
-                if (n == 0) {
-                    /* Release keeps the last position and the contact's id:
-                     * sending (0,0) makes the iPhone see the finger jump to the
-                     * top-left corner, so a tap becomes a long swipe and the tap
-                     * action never fires. */
-                    sent = airplay_server_send_touch_up(s_touch_id, last_x[0], last_y[0]);
-                    /* A release the iPhone does not process leaves a phantom
-                     * contact: dragging keeps working (moves of that contact)
-                     * while every later tap is just another move, so only the
-                     * first tap of a session does anything. Repeat the release
-                     * once so a single lost report cannot strand the contact. */
-                    if (sent) {
-                        vTaskDelay(pdMS_TO_TICKS(5));
-                        airplay_server_send_touch_up(s_touch_id, last_x[0], last_y[0]);
-                    }
-                } else {
-                    sent = airplay_server_send_touch(s_touch_id, x, y, n);
+            if ((dx >= TOUCH_MOVE_DEADZONE || dy >= TOUCH_MOVE_DEADZONE) &&
+                (now_us - last_send_us) >= TOUCH_MOVE_INTERVAL_US) {
+                /* Position-based coalescing: compare against last SENT point,
+                 * so if finger stops the final step still goes out on time. */
+                uint16_t tx[2] = { cur_x, 0 }, ty[2] = { cur_y, 0 };
+                int64_t ts0 = esp_timer_get_time();
+                bool ok = airplay_server_send_touch(touch_id, tx, ty, 1);
+                uint32_t dus = (uint32_t)(esp_timer_get_time() - ts0);
+                send_us_sum += dus;
+                if (dus > send_us_max) send_us_max = dus;
+                last_send_us = now_us;
+                if (ok) {
+                    last_x = cur_x; last_y = cur_y;
+                    n_mv++;
                 }
-                if (sent || n == 0) {
-                    ESP_LOGI(TAG, "touch: %d pt(s) first=(%u,%u) hid=(%u,%u) %s", n,
-                             n ? pts[0].x : 0, n ? pts[0].y : 0, x[0], y[0],
-                             sent ? "sent" : (n ? "not sent (no session)" : "up sent"));
-                }
-                last_n = n;
-                for (int i = 0; i < n; i++) { last_x[i] = x[i]; last_y[i] = y[i]; }
             }
         }
-        /* Diagnostic while held: the controller keeps reporting the same
-         * point, so the change-based path above stays quiet; log the raw and
-         * HID coordinates at ~5 Hz so a held finger is visible in the log. */
-        if (n > 0 && down && esp_timer_get_time() - last_diag > 200000) {
-            last_diag = esp_timer_get_time();
-            ESP_LOGI(TAG, "touch: held %d pt(s) raw=(%u,%u) hid=(%u,%u) id=%u", n,
-                     pts[0].x, pts[0].y, x[0], y[0], pts[0].id);
-        }
-        /* 4 ms poll (was 10 ms): the CPT controller updates at ~50-60 Hz, so
-         * a 10 ms loop already missed half the fresh samples; polling every
-         * 4 ms reads a new report almost every cycle and keeps the drag
-         * latency to ~one I2C transaction (~1.5 ms) + event-channel time. */
-        was_down = down;
-        vTaskDelay(pdMS_TO_TICKS(4));
+        prev_down_flag = raw_down;
     }
 }
 
 esp_err_t carplay_touch_start(void)
 {
-    BaseType_t ok = xTaskCreatePinnedToCore(video_touch_task, "touch_poll", 4096, NULL, 2, NULL, 1);
+    /* Priority 8 (above LVGL 4 and OpenH264 parser 5 on core 1): touch sampling
+     * must not be starved mid-drag by decode slices. Each poll is ~1 ms of I2C
+     * every 5 ms (~20% worst case), stack stays 4 KB internal RAM. */
+    BaseType_t ok = xTaskCreatePinnedToCore(video_touch_task, "touch_poll", 4096, NULL, 8, NULL, 1);
     return ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }

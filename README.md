@@ -35,9 +35,9 @@
 - USB 2.0 Type-A Host 口接 iPhone（与 OTG Type-C 共用 OTG HS 控制器，使用时需拔掉 OTG 线）。
 - vendor 请求 `0x52` → 学习并切换含 USBMUX + NCM 的 CarPlay 配置（掉电重枚举）→ USBMUX v2（16 路并发虚拟 TCP）→ lockdown 配对（NVS 保存 PairRecord）与 TLS 1.2 → `com.apple.carkit.service`。
 - 纯 C iAP2：CSM 编解码、链路层（SYN/ACK、重传、分片）、MFi AuthV3（ECDSA P-256 软件签名，mbedTLS）→ NCM/IPv6 link-local → AirPlay 7000（pair-verify、auth-setup、SETUP、屏幕 type 110，ChaCha20-Poly1305，AVCC→Annex B）。
-- 解码：Cisco **OpenH264 2.6.0** 纯 C++ 软解（iPhone 发 High Profile + CABAC，ESP32-P4 无 H.264 硬解），双核流水线 + 参考帧保护/丢帧掩盖；PPA 缩放旋转到 854×480 帧缓冲（MADCTL `0x60` 横屏）。
-- 触摸：本地 CPT/CST8xx 触摸（I2C1，GPIO30/31/29，地址 `0x58`）→ AirPlay 加密事件通道 `hidSendReport` 回传 iPhone。
-- 实机状态：投屏、触摸回传链路均已跑通；iPhone 推送 640×360 流时，2026-12-26 串口日志实测画面输出约 **16~19 fps**（见「已知限制」）。
+- 解码：Cisco **OpenH264 2.6.0** 纯 C++ 软解（iPhone 发 High Profile + CABAC，ESP32-P4 无 H.264 硬解），双核流水线 + 参考帧保护/丢帧掩盖；PPA 缩放旋转到 854×480 帧缓冲（MADCTL `0x60` 横屏）。`/info maxFPS=20`，8 帧有界输入队列，超龄帧优先丢弃以保持低延迟（稳态解码约 28.7 ms/帧、队列接近 0）。
+- 触摸：本地 CPT/CST8xx 触摸（I2C1，GPIO30/31/29，地址 `0x58`）→ AirPlay 加密事件通道 `hidSendReport` 回传 iPhone。5 ms 定时轮询（优先级 8）、`TCP_NODELAY` + 事件通道互斥锁 + 预编码 HID bplist 模板，点击/滑动按 8 HID px 或 180 ms 长按消歧，短时漏报沿用上次坐标避免误判为滑动。
+- 实机状态：投屏、触摸回传链路均已跑通；iPhone 推送 640×360 流时，2026-12-26 串口日志实测静态画面约 **20 fps**，连续动态交互约 **13~16 fps**（见「已知限制」）。
 
 ### NAV 导航（`nav_client.c` / `nav_map.c` / `nav_ui.c`）
 - BLE Peripheral，NUS 风格服务：Service `0xFFE0`、RX `0xFFE1`（写）、TX `0xFFE2`（notify）。
@@ -193,7 +193,7 @@ cc -std=c11 -Wall -Wextra -Werror -Imain \
 ---
 
 ## 已知限制
-- CarPlay 帧率主要受软解吞吐限制：640×360 输入、串口 `video_test` 实测平均解码约 51~52 ms/帧，画面输出约 **16~19 fps**（早期版本约 3 fps，后经流水线/错误掩盖/参考帧保护等优化提升；日志统计窗口较短，连续动态画面下帧率可能有波动）。后续可进一步优化解码并行度与色彩转换以接近 25~30 fps。
+- CarPlay 帧率主要受软解吞吐限制：640×360 输入，串口 `video_test` 实测稳态平均解码约 **28.7 ms/帧（约 20 fps，输入队列 q≈0）**；连续动态交互时 IDR 更频繁，解码上升到约 60~88 ms/帧、画面约 **13~16 fps**（早期版本约 3 fps，后经流水线、错误掩盖、低延迟有界队列与关键帧同步优化提升）。为保证触摸跟手，超过 160 ms 的旧帧会被主动丢弃，偶发参考帧丢失由 OpenH264 错误掩盖处理。后续可进一步优化解码并行度与色彩转换以接近 25~30 fps。
 - GT6 的 RMSSD 仅在手环随 0x2A37 上报 RR 间期时有值；RSSI 只在广播时刻采样。
 - NAV 地图标签（路名 POI 文字）暂未绘制到地图上；比例尺固定 `1 m/px`，触摸缩放/拖动尚未实现；`0x82` 状态通知、`0x07` 设置持久化未实现。
 - 中文字库为 GB2312 一级 3755 字，个别生僻地名用字可能显示为方框；补充字符后重新运行 `lv_font_conv` 即可。

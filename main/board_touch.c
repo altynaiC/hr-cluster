@@ -260,45 +260,71 @@ static bool read_cpt(board_touch_point_t *out)
 
     static bool last_down = false;
     static uint16_t last_nx = 0xFFFF, last_ny = 0xFFFF;
-    static int64_t last_log_us = 0;
+    static uint32_t bad_jump = 0;
     static int64_t last_hb_us = 0;
+    static int64_t last_valid_down_us = 0;
     int64_t now_us = esp_timer_get_time();
     /* 1 Hz heartbeat: proves the polling task is alive and shows the raw CPT
      * report even when no touch is detected, to separate a stuck task from a
      * controller that stopped reporting contacts. */
     if (now_us - last_hb_us > 1000000) {
         last_hb_us = now_us;
-        ESP_LOGI(TAG, "CPT hb b8=0x%02x raw=(%u,%u) ack=%d intfree=%u",
-                 b[8], nx, ny, (int)ack_err,
+        ESP_LOGI(TAG, "CPT hb b8=0x%02x raw=(%u,%u) ack=%d bad_jump=%u intfree=%u",
+                 b[8], nx, ny, (int)ack_err, (unsigned)bad_jump,
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     }
 
     if (down && nx < s_native_w && ny < s_native_h) {
+        /* The CPT controller occasionally emits a corrupt sample with a zero
+         * coordinate (nx=0 or ny=0) or a huge jump while the finger is held.
+         * Sending that straight to the iPhone makes a tap look like a 200-400 px
+         * swipe. Reject impossible single-frame jumps (>120 native px, ~1.7 m/s
+         * at 5 ms polling) and zero-edge glitches, holding the last valid point
+         * so the contact neither jumps nor breaks. */
+        bool bad = false;
+        /* Keep jump protection alive across brief (<80 ms) dropped reports:
+         * resetting last_down on one b8=0x00 gap let the next corrupt sample
+         * arrive as a "new contact" with a 200-400 px bogus coordinate. */
+        bool guard = last_down && (now_us - last_valid_down_us < 80000);
+        if (guard) {
+            int dx = (int)nx - (int)last_nx;
+            int dy = (int)ny - (int)last_ny;
+            if (dx < 0) dx = -dx;
+            if (dy < 0) dy = -dy;
+            if (dx > 120 || dy > 120) bad = true;
+            if ((nx == 0 || ny == 0) && (last_nx > 40 || last_ny > 40)) bad = true;
+        }
+        if (bad) {
+            bad_jump++;
+            nx = last_nx;
+            ny = last_ny;
+        } else {
+            last_nx = nx;
+            last_ny = ny;
+            last_valid_down_us = now_us;
+        }
         out[0].id = 0;
         out[0].strength = 1;
         map_point(nx, ny, &out[0].x, &out[0].y);
-        if (down != last_down || ((nx != last_nx || ny != last_ny) && now_us - last_log_us > 120000)) {
-            last_log_us = now_us;
-            last_nx = nx;
-            last_ny = ny;
-            ESP_LOGI(TAG, "CPT raw=(%u,%u) -> logical=(%u,%u) b=[%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x]",
-                     nx, ny, out[0].x, out[0].y,
-                     b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]);
-        }
         last_down = true;
         return true;
     }
 
-    if (last_down) {
-        ESP_LOGI(TAG, "CPT released (b8=0x%02x nx=%u ny=%u)", b[8], nx, ny);
+    if (now_us - last_valid_down_us > 80000) {
+        last_down = false;
+        last_nx = last_ny = 0xFFFF;
     }
-    last_down = false;
     return false;
 }
 
 bool board_touch_read(board_touch_point_t *out, int max_points)
 {
     if (!s_ready || !out || max_points <= 0) return false;
+    /* Zero every slot up front: callers iterate over strength/id of the whole
+     * array, and single-touch paths only populate out[0]. Leaving out[1..] as
+     * stack garbage produced phantom extra fingers with random coordinates. */
+    if (max_points > 16) max_points = 16;
+    memset(out, 0, (size_t)max_points * sizeof(*out));
 
     if (s_kind == TOUCH_KIND_CPT_0X58) {
         return read_cpt(out);
