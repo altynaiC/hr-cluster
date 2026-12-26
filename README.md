@@ -10,6 +10,20 @@
 
 ---
 
+## 实机效果（手机拍摄，已裁剪/透视校正到屏幕画面）
+
+| 桌面（GT6 / CARPLAY / NAV 三入口） | 心率仪表盘（GT6 BLE 实时心率） |
+|---|---|
+| ![桌面](docs/images/launcher.jpg) | ![心率仪表盘](docs/images/hr-dashboard.jpg) |
+
+| CarPlay 横屏（顶部叠加显示当前心率 HR / MAX） | NAV 导航（BikeHud 地图 + 中文转向 + 顶栏心率/速度/剩余） |
+|---|---|
+| ![CarPlay](docs/images/carplay-home.jpg) | ![NAV 导航](docs/images/nav-map.jpg) |
+
+> 上图均为实机运行照片：心率页显示手表实时上报 `82 BPM` 与电量 `43%`；CarPlay 页为 iPhone 桌面镜像（左上角 HOME 为本地按钮，顶栏 `HR 82 / MAX 84` 为本地心率叠加显示，CarPlay 内嵌心率显示功能同步保留）；NAV 页显示 BikeHud 推送的矢量地图、粉色路线/橙色路段、自车位置、`88 m` 距离、中文「右转」，顶栏依次为速度 `0 km/h`、剩余 `2.8 km`、预计 `11 min`、时间 `13:38`、心率 `HR 83`。
+
+---
+
 ## 功能特性
 
 ### 心率（`hr_client.c` / `hr_ui.c`）
@@ -23,7 +37,7 @@
 - 纯 C iAP2：CSM 编解码、链路层（SYN/ACK、重传、分片）、MFi AuthV3（ECDSA P-256 软件签名，mbedTLS）→ NCM/IPv6 link-local → AirPlay 7000（pair-verify、auth-setup、SETUP、屏幕 type 110，ChaCha20-Poly1305，AVCC→Annex B）。
 - 解码：Cisco **OpenH264 2.6.0** 纯 C++ 软解（iPhone 发 High Profile + CABAC，ESP32-P4 无 H.264 硬解），双核流水线 + 参考帧保护/丢帧掩盖；PPA 缩放旋转到 854×480 帧缓冲（MADCTL `0x60` 横屏）。
 - 触摸：本地 CPT/CST8xx 触摸（I2C1，GPIO30/31/29，地址 `0x58`）→ AirPlay 加密事件通道 `hidSendReport` 回传 iPhone。
-- 实机状态：投屏、触摸回传链路均已跑通；当前瓶颈在软解吞吐，CarPlay 画面帧率约 **3~5 fps**（见「已知限制」）。
+- 实机状态：投屏、触摸回传链路均已跑通；iPhone 推送 640×360 流时，2026-12-26 串口日志实测画面输出约 **16~19 fps**（见「已知限制」）。
 
 ### NAV 导航（`nav_client.c` / `nav_map.c` / `nav_ui.c`）
 - BLE Peripheral，NUS 风格服务：Service `0xFFE0`、RX `0xFFE1`（写）、TX `0xFFE2`（notify）。
@@ -179,7 +193,7 @@ cc -std=c11 -Wall -Wextra -Werror -Imain \
 ---
 
 ## 已知限制
-- CarPlay 软解吞吐是主要瓶颈（当前实机约 3~5 fps）；后续方向是降低 recon 线程负载、优化错误掩盖与分辨率协商。
+- CarPlay 帧率主要受软解吞吐限制：640×360 输入、串口 `video_test` 实测平均解码约 51~52 ms/帧，画面输出约 **16~19 fps**（早期版本约 3 fps，后经流水线/错误掩盖/参考帧保护等优化提升；日志统计窗口较短，连续动态画面下帧率可能有波动）。后续可进一步优化解码并行度与色彩转换以接近 25~30 fps。
 - GT6 的 RMSSD 仅在手环随 0x2A37 上报 RR 间期时有值；RSSI 只在广播时刻采样。
 - NAV 地图标签（路名 POI 文字）暂未绘制到地图上；比例尺固定 `1 m/px`，触摸缩放/拖动尚未实现；`0x82` 状态通知、`0x07` 设置持久化未实现。
 - 中文字库为 GB2312 一级 3755 字，个别生僻地名用字可能显示为方框；补充字符后重新运行 `lv_font_conv` 即可。
