@@ -20,7 +20,7 @@
 |---|---|
 | ![CarPlay](docs/images/carplay-home.jpg) | ![NAV 导航](docs/images/nav-map.jpg) |
 
-> 上图均为实机运行照片：心率页显示手表实时上报 `82 BPM` 与电量 `43%`；CarPlay 页为 iPhone 桌面镜像（左上角 HOME 为本地按钮，顶栏 `HR 82 / MAX 84` 为本地心率叠加显示，CarPlay 内嵌心率显示功能同步保留）；NAV 页显示 BikeHud 推送的矢量地图、粉色路线/橙色路段、自车位置、`88 m` 距离、中文「右转」，顶栏依次为速度 `0 km/h`、剩余 `2.8 km`、预计 `11 min`、时间 `13:38`、心率 `HR 83`。
+> 上图均为实机运行照片：心率页显示手表实时上报 `75 BPM`、电量 `41%`、AVG/MAX/MIN `77/85/72`，64 px 大字数字配 `BPM ♥`，趋势曲线固定 `40–200 bpm` 标度；CarPlay 页为 iPhone 桌面镜像（左上角 HOME 为本地按钮，顶栏 `HR / MAX` 为本地心率叠加显示，CarPlay 内嵌心率显示功能同步保留）；NAV 页显示 BikeHud 推送的矢量地图、粉色路线/橙色路段、自车位置、`15 m` 距离、中文「左转」，顶栏依次为速度 `0 km/h`、剩余 `17.6 km`、预计 `70 min`、时间 `23:37`、红心心率 `♥ 68`。
 
 ---
 
@@ -28,15 +28,15 @@
 
 ### 心率（`hr_client.c` / `hr_ui.c`）
 - 扫描 0x180D Heart Rate Service，订阅 0x2A37；支持在 `menuconfig` 中指定目标广播名（如 `HUAWEI GT 6`），否则自动连信号最强的 0x180D 设备。
-- 自动重连、掉线重扫；心率区间环 + 大字 BPM + 平均/最大/最小 + 趋势曲线。
+- 自动重连、掉线重扫；心率区间环 + 64 px 大字 BPM（配 `BPM ♥` 红心）+ 平均/最大/最小 + 固定 `40–200 bpm` 标度的趋势曲线（3×3 小圆点、细网格与刻度）。
 - 支持 HRM 电池服务等附加特征发现（按设备实际支持情况）。
 
 ### CarPlay（`carplay_*.c` / `iap2_*.c` / `cp_lockdown.c` / `airplay/`）
 - USB 2.0 Type-A Host 口接 iPhone（与 OTG Type-C 共用 OTG HS 控制器，使用时需拔掉 OTG 线）。
 - vendor 请求 `0x52` → 学习并切换含 USBMUX + NCM 的 CarPlay 配置（掉电重枚举）→ USBMUX v2（16 路并发虚拟 TCP）→ lockdown 配对（NVS 保存 PairRecord）与 TLS 1.2 → `com.apple.carkit.service`。
 - 纯 C iAP2：CSM 编解码、链路层（SYN/ACK、重传、分片）、MFi AuthV3（ECDSA P-256 软件签名，mbedTLS）→ NCM/IPv6 link-local → AirPlay 7000（pair-verify、auth-setup、SETUP、屏幕 type 110，ChaCha20-Poly1305，AVCC→Annex B）。
-- 解码：Cisco **OpenH264 2.6.0** 纯 C++ 软解（iPhone 发 High Profile + CABAC，ESP32-P4 无 H.264 硬解），双核流水线 + 参考帧保护/丢帧掩盖；PPA 缩放旋转到 854×480 帧缓冲（MADCTL `0x60` 横屏）。`/info maxFPS=20`，8 帧有界输入队列，超龄帧优先丢弃以保持低延迟（稳态解码约 28.7 ms/帧、队列接近 0）。
-- 触摸：本地 CPT/CST8xx 触摸（I2C1，GPIO30/31/29，地址 `0x58`）→ AirPlay 加密事件通道 `hidSendReport` 回传 iPhone。5 ms 定时轮询（优先级 8）、`TCP_NODELAY` + 事件通道互斥锁 + 预编码 HID bplist 模板，点击/滑动按 8 HID px 或 180 ms 长按消歧，短时漏报沿用上次坐标避免误判为滑动。
+- 解码：Cisco **OpenH264 2.6.0** 纯 C++ 软解（iPhone 发 High Profile + CABAC，ESP32-P4 无 H.264 硬解），双核流水线 + 参考帧保护/丢帧掩盖；PPA 缩放旋转到 854×480 帧缓冲（MADCTL `0x60` 横屏）。`/info maxFPS=20`，20 帧有界队列（保留 12 帧、超龄 600 ms 丢弃），任何丢帧都会请求下一个 IDR 干净重置解码器以避免参考链断裂造成的花屏割裂；DPI 双缓冲加锁并等 vsync 切换，桌面页跳过视频解码（稳态解码约 28.7 ms/帧、队列接近 0）。
+- 触摸：本地 CPT/CST8xx 触摸（I2C1，GPIO30/31/29，地址 `0x58`）→ AirPlay 加密事件通道 `hidSendReport` 回传 iPhone。自适应轮询（空闲 10 ms / 按下及抬手后 200 ms 内 5 ms，优先级 5 与解码器同级）、`TCP_NODELAY` + 事件通道互斥锁 + 预编码 HID bplist 模板，点击/滑动按 8 HID px 或 180 ms 长按消歧，短时漏报沿用上次坐标避免误判为滑动。
 - 实机状态：投屏、触摸回传链路均已跑通；iPhone 推送 640×360 流时，2026-12-26 串口日志实测静态画面约 **20 fps**，连续动态交互约 **13~16 fps**（见「已知限制」）。
 
 ### NAV 导航（`nav_client.c` / `nav_map.c` / `nav_ui.c`）
@@ -47,7 +47,7 @@
   - `0x07` / `0x08` 设置读写（当前回 `0x81` count=0）、`0x09` 天气、`0x0A` 语音（忽略）
 - 2D 俯视矢量地图软件光栅化（854×480 RGB565，PSRAM）：地块/绿地/林地/公园/水系/建筑 → 道路分层 casing/fill → 路线最后绘制（爬坡橙、下坡绿、普通路线粉）→ POI（信号灯、限速、彩色圆点）→ 车头朝上旋转的自车箭头；日/夜两套调色板。
 - HUD 界面（全屏地图 + 大顶栏 + 左侧转向卡片）：
-  - 顶栏（高 92 px）：速度（48 px）+ `km/h` ｜ 剩余距离（36 px 白）+ ETA（36 px 灰）｜ 时钟（36 px）｜ `HR` 心率（36 px 红），固定列居中/右对齐 + 分隔线。
+  - 顶栏（高 92 px）：速度（48 px）+ `km/h` ｜ 剩余距离（36 px 数字 + 16 px `km`）+ ETA（36 px 数字 + 16 px `min`）｜ 时钟（36 px）｜ `♥` 红心（24 px）+ 心率数字（48 px 红），固定列居中/右对齐 + 分隔线。
   - 左侧转向卡片：转向符号、距转弯点距离、中文路名（`lv_font_conv` 生成的 28 px 2bpp 中文字库，GB2312 一级 3755 字 + 标点 + ASCII）。
   - 非 NAV 页面时刷新定时器自动跳过，不占用 CarPlay / 心率页资源。
 
@@ -87,6 +87,8 @@ main/                     应用源码
   nav_map.c/.h            地图帧重组/CRC/解压/解析 + 2D 矢量光栅化
   nav_ui.c                NAV 全屏地图 HUD 界面
   nav_cjk_28.c            28 px 2bpp 中文字库（由 Noto Sans SC 生成，OFL）
+  nav_heart_24.c          24 px 2bpp 红心 ♥ 字形（Noto Sans SC，OFL）
+  hr_bpm_64.c             64 px 4bpp 大字心率数字字库（Montserrat SemiBold，OFL）
   ui_shell.c              启动器与 HOME 切换（心率 / CarPlay / NAV 三页）
   carplay_host.c          CarPlay USB Host 枚举、0x52 配置切换、会话编排
   usbmux_stream.c         USBMUX v2 复用与虚拟 TCP

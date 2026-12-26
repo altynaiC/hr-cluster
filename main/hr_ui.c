@@ -6,6 +6,11 @@
 #include "hr_client.h"
 #include "hr_ui.h"
 
+/* 64 px Montserrat SemiBold digits (OFL) for the primary BPM readout, and the
+ * 24 px Noto Sans SC heart glyph shared with the NAV top bar. */
+LV_FONT_DECLARE(hr_bpm_64)
+LV_FONT_DECLARE(nav_heart_24)
+
 /* Logical landscape frame is 854x480. ui_shell puts a 104x40 HOME button at
  * (8,8), so the header status pill starts at x=124. */
 #define SCREEN_W      854
@@ -52,7 +57,6 @@ static lv_obj_t *s_reconn_lbl;
 static uint32_t s_reconn_req_ms;
 static bool s_chart_pressed;
 static uint32_t s_chart_sel_id;
-static int32_t s_chart_ymin = 40, s_chart_ymax = 200;
 static lv_obj_t *s_chart;
 static lv_chart_series_t *s_series;
 static hr_state_t s_shown_state = HR_STATE_STARTING;
@@ -187,15 +191,30 @@ esp_err_t hr_ui_create(lv_display_t *disp)
 
     s_bpm_lbl = lv_label_create(s_arc);
     lv_label_set_text(s_bpm_lbl, "--");
-    lv_obj_set_style_text_font(s_bpm_lbl, &lv_font_montserrat_48, 0);
+    lv_obj_set_style_text_font(s_bpm_lbl, &hr_bpm_64, 0);
     lv_obj_set_style_text_color(s_bpm_lbl, lv_color_hex(COL_TEXT), 0);
-    lv_obj_align(s_bpm_lbl, LV_ALIGN_CENTER, 0, -22);
+    lv_obj_align(s_bpm_lbl, LV_ALIGN_CENTER, 0, -24);
 
-    lv_obj_t *unit = lv_label_create(s_arc);
+    /* "BPM" + a red heart beside it, centred under the big number. */
+    lv_obj_t *unit_grp = lv_obj_create(s_arc);
+    lv_obj_remove_style_all(unit_grp);
+    lv_obj_set_size(unit_grp, 140, 32);
+    lv_obj_align(unit_grp, LV_ALIGN_CENTER, 0, 48);
+    lv_obj_remove_flag(unit_grp, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(unit_grp, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_flex_flow(unit_grp, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(unit_grp, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(unit_grp, 6, 0);
+
+    lv_obj_t *unit = lv_label_create(unit_grp);
     lv_label_set_text(unit, "BPM");
     lv_obj_set_style_text_font(unit, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(unit, lv_color_hex(COL_DIM), 0);
-    lv_obj_align(unit, LV_ALIGN_CENTER, 0, 36);
+
+    lv_obj_t *heart = lv_label_create(unit_grp);
+    lv_label_set_text(heart, "♥");
+    lv_obj_set_style_text_font(heart, &nav_heart_24, 0);
+    lv_obj_set_style_text_color(heart, lv_color_hex(COL_ZONE5), 0);
 
     s_zone_lbl = lv_label_create(scr);
     lv_label_set_text(s_zone_lbl, "");
@@ -222,14 +241,41 @@ esp_err_t hr_ui_create(lv_display_t *disp)
     s_pos_lbl = make_tile_value(wear_tile);
     s_hrv_lbl = s_batt_lbl;   /* legacy pointer no longer used for RMSSD */
 
-    s_chart = lv_chart_create(scr);
-    lv_obj_set_size(s_chart, 432, 160);
-    lv_obj_set_pos(s_chart, 400, 290);
+    /* HR trend: fixed 40..200 bpm scale with subtle grid and small round dots. */
+    lv_obj_t *chart_panel = make_panel(scr, 400, 290, 436, 160);
+    lv_obj_remove_flag(chart_panel, LV_OBJ_FLAG_SCROLLABLE);
+
+    static const int s_ticks[5] = { 200, 160, 120, 80, 40 };
+    for (int i = 0; i < 5; i++) {
+        lv_obj_t *tick = lv_label_create(chart_panel);
+        lv_label_set_text_fmt(tick, "%d", s_ticks[i]);
+        lv_obj_set_style_text_font(tick, &lv_font_montserrat_14, 0);
+        lv_obj_set_style_text_color(tick, lv_color_hex(COL_DIM), 0);
+        lv_obj_set_style_bg_color(tick, lv_color_hex(COL_PANEL), 0);
+        lv_obj_set_style_bg_opa(tick, LV_OPA_COVER, 0);
+        lv_obj_set_pos(tick, 8, 8 + i * 36 - 9);
+    }
+
+    s_chart = lv_chart_create(chart_panel);
+    lv_obj_set_size(s_chart, 436, 160);
+    lv_obj_set_pos(s_chart, 0, 0);
     lv_chart_set_type(s_chart, LV_CHART_TYPE_LINE);
     lv_chart_set_point_count(s_chart, CONFIG_HR_STATS_HISTORY);
     lv_chart_set_range(s_chart, LV_CHART_AXIS_PRIMARY_Y, 40, 200);
-    lv_chart_set_div_line_count(s_chart, 0, 0);
-    lv_obj_set_style_line_width(s_chart, 3, LV_PART_INDICATOR);
+    lv_chart_set_div_line_count(s_chart, 5, 0);
+    lv_obj_set_style_pad_left(s_chart, 40, 0);
+    lv_obj_set_style_pad_right(s_chart, 10, 0);
+    lv_obj_set_style_pad_top(s_chart, 8, 0);
+    lv_obj_set_style_pad_bottom(s_chart, 8, 0);
+    lv_obj_set_style_line_width(s_chart, 1, LV_PART_MAIN);
+    lv_obj_set_style_line_color(s_chart, lv_color_hex(COL_EDGE), LV_PART_MAIN);
+    lv_obj_set_style_line_opa(s_chart, LV_OPA_40, LV_PART_MAIN);
+    lv_obj_set_style_line_width(s_chart, 2, LV_PART_ITEMS);
+    lv_obj_set_style_line_rounded(s_chart, true, LV_PART_ITEMS);
+    lv_obj_set_style_width(s_chart, 3, LV_PART_INDICATOR);
+    lv_obj_set_style_height(s_chart, 3, LV_PART_INDICATOR);
+    lv_obj_set_style_radius(s_chart, 2, LV_PART_INDICATOR);
+    lv_obj_set_style_border_width(s_chart, 0, LV_PART_INDICATOR);
     lv_obj_set_style_bg_opa(s_chart, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_chart, 0, 0);
     lv_obj_add_flag(s_chart, LV_OBJ_FLAG_CLICKABLE);
@@ -245,7 +291,7 @@ esp_err_t hr_ui_create(lv_display_t *disp)
     }
 
     s_chart_lbl = lv_label_create(scr);
-    lv_label_set_text(s_chart_lbl, "HR TREND  (press chart to inspect)");
+    lv_label_set_text(s_chart_lbl, "HR TREND  40-200 bpm  (press chart to inspect)");
     lv_obj_set_style_text_font(s_chart_lbl, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_color(s_chart_lbl, lv_color_hex(COL_DIM), 0);
     lv_obj_set_pos(s_chart_lbl, 400, 454);
@@ -380,31 +426,15 @@ static void hr_ui_refresh(lv_timer_t *timer)
     }
     lv_label_set_text(s_pos_lbl, loc_text(snap.sensor_loc));
 
-    /* history_head points at the oldest sample once the ring is full */
+    /* history_head points at the oldest sample once the ring is full.
+     * Y axis stays fixed at 40..200 bpm so the trend is directly comparable. */
     int start = snap.history_len == CONFIG_HR_STATS_HISTORY ? snap.history_head : 0;
-    int32_t vmin = 250, vmax = 0;
     for (int i = 0; i < CONFIG_HR_STATS_HISTORY; i++) {
         int32_t v = LV_CHART_POINT_NONE;
         if (i < snap.history_len) {
             v = snap.history[(start + i) % CONFIG_HR_STATS_HISTORY];
-            if (v < vmin) vmin = v;
-            if (v > vmax) vmax = v;
         }
         lv_chart_set_value_by_id(s_chart, s_series, i, v);
-    }
-    if (snap.history_len > 0) {
-        int32_t ymin = vmin - 5, ymax = vmax + 5;
-        if (ymin < 30) ymin = 30;
-        if (ymax > 220) ymax = 220;
-        if (ymax - ymin < 20) {
-            ymin = vmax - 10; if (ymin < 30) ymin = 30;
-            ymax = ymin + 20; if (ymax > 220) ymax = 220;
-        }
-        if (ymin != s_chart_ymin || ymax != s_chart_ymax) {
-            s_chart_ymin = ymin;
-            s_chart_ymax = ymax;
-            lv_chart_set_range(s_chart, LV_CHART_AXIS_PRIMARY_Y, ymin, ymax);
-        }
     }
 
     if (s_chart_pressed && snap.history_len > 0) {
@@ -418,12 +448,7 @@ static void hr_ui_refresh(lv_timer_t *timer)
                               (unsigned)age);
         lv_obj_set_style_text_color(s_chart_lbl, lv_color_hex(COL_ZONE3), 0);
     } else {
-        if (snap.history_len > 0) {
-            lv_label_set_text_fmt(s_chart_lbl, "HR TREND  range %d-%d bpm (press to inspect)",
-                                  (int)(s_chart_ymin + 5), (int)(s_chart_ymax - 5));
-        } else {
-            lv_label_set_text(s_chart_lbl, "HR TREND  (press chart to inspect)");
-        }
+        lv_label_set_text(s_chart_lbl, "HR TREND  40-200 bpm  (press chart to inspect)");
         lv_obj_set_style_text_color(s_chart_lbl, lv_color_hex(COL_DIM), 0);
     }
 }

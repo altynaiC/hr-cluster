@@ -20,6 +20,7 @@
 #include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_check.h"
@@ -84,6 +85,10 @@ static size_t s_fb_size;
 static int s_fb_idx;
 static int s_front_fb;            /* buffer most recently handed to draw_bitmap */
 static SemaphoreHandle_t s_vsync_sem;
+/* Serialises the two writers of the DPI frame buffers (video_show on the
+ * render task and carplay_video_blit_rgb888 on the LVGL task) so a page
+ * switch never lets PPA overwrite the buffer the DPI DMA is scanning. */
+static SemaphoreHandle_t s_fb_mtx;
 
 static int s_dec_w, s_dec_h;      /* decoded picture size */
 static uint8_t *s_packed;         /* I420 -> PPA YUV420 packed (12bpp, PSRAM) */
@@ -141,6 +146,10 @@ static esp_err_t video_pipeline_init(void)
         };
         ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_register_event_callbacks(s_panel, &cbs, NULL),
                             TAG, "register refresh cb failed");
+    }
+    if (!s_fb_mtx) {
+        s_fb_mtx = xSemaphoreCreateMutex();
+        ESP_RETURN_ON_FALSE(s_fb_mtx, ESP_ERR_NO_MEM, TAG, "fb mutex create failed");
     }
 
     ESP_RETURN_ON_ERROR(esp_lcd_dpi_panel_get_frame_buffer(s_panel, 2, (void **)&s_fb[0], (void **)&s_fb[1]),
@@ -307,7 +316,11 @@ static void overlay_clear(uint8_t *fb, int lx0, int lx1)
     }
 }
 
-static bool s_hr_ov_inited[2];
+/* Overlay content version: each DPI frame buffer remembers which HR/content
+ * version it has painted, so a buffer is only repainted when the data actually
+ * changes (or after carplay_overlay_reset), not on every flip. */
+static uint32_t s_hr_ov_ver[2];
+static uint32_t s_hr_ov_version = 1;
 static bool s_sidebars_black[2];
 static uint16_t s_hr_ov_bpm = 0xFFFF, s_hr_ov_max = 0xFFFF;
 static bool s_hr_ov_live = true;
@@ -318,7 +331,7 @@ static hr_snapshot_t s_hr_ov_snap;
  * after the LVGL shell has just repainted both DPI frame buffers). */
 static void carplay_overlay_reset(void)
 {
-    s_hr_ov_inited[0] = s_hr_ov_inited[1] = false;
+    s_hr_ov_ver[0] = s_hr_ov_ver[1] = 0;
     s_sidebars_black[0] = s_sidebars_black[1] = false;
 }
 
@@ -429,10 +442,12 @@ static void carplay_overlay_hr(uint8_t *fb)
     if (live) hr_zone_color(s_hr_ov_snap.bpm, &zone_r, &zone_g, &zone_b);
     else      { zone_r = 0x5B; zone_g = 0x6B; zone_b = 0x7C; }
 
-    bool text_due = !s_hr_ov_inited[s_fb_idx] || live != s_hr_ov_live ||
-                    (live && s_hr_ov_snap.bpm != s_hr_ov_bpm) ||
-                    (s_hr_ov_snap.max_bpm != s_hr_ov_max);
-    bool bars_due = !s_sidebars_black[0] || !s_sidebars_black[1];
+    bool content_new = live != s_hr_ov_live ||
+                       (live && s_hr_ov_snap.bpm != s_hr_ov_bpm) ||
+                       (s_hr_ov_snap.max_bpm != s_hr_ov_max);
+    if (content_new) s_hr_ov_version++;
+    bool text_due = s_hr_ov_ver[s_fb_idx] != s_hr_ov_version;
+    bool bars_due = !s_sidebars_black[s_fb_idx];
 
     /* --- "No phone" banner ----------------------------------------------
      * CarPlay pauses H.264 frames when the picture is static (static map,
@@ -446,17 +461,16 @@ static void carplay_overlay_hr(uint8_t *fb)
      * gates on !s_no_phone_shown, so we just need to transition here. */
     bool banner_due = no_phone && !s_no_phone_shown;
 
-    if (!text_due && !bars_due && !banner_due) {
-        (void)fb;
-        return;
-    }
+    if (!fb || (!text_due && !bars_due && !banner_due)) return;
     s_hr_ov_bpm = live ? s_hr_ov_snap.bpm : 0;
     s_hr_ov_max = s_hr_ov_snap.max_bpm;
     s_hr_ov_live = live;
-    s_hr_ov_inited[0] = s_hr_ov_inited[1] = true;
-
-    for (int bi = 0; bi < 2; bi++) {
-        uint8_t *dst = s_fb[bi];
+    /* Only compose into the back buffer (caller holds s_fb_mtx and has already
+     * called fb_begin_frame()). Painting both buffers wrote into the one DPI
+     * DMA was scanning and doubled the ~1.2 MB cache write-back on HR updates. */
+    const int bi = s_fb_idx;
+    uint8_t *dst = fb;
+    {
         if (bars_due) {
             /* Pillarbox (logical x outside the 800 px picture) gets the dark
              * slate instead of bare black, including the right-hand 54 px
@@ -519,24 +533,33 @@ static void carplay_overlay_hr(uint8_t *fb)
         esp_cache_msync(dst, (size_t)PANEL_W * PANEL_H * 3u,
                         ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
     }
+    s_hr_ov_ver[bi] = s_hr_ov_version;
 #else
     (void)fb;
 #endif
 }
 
-static esp_err_t video_show(const uint8_t *i420)
+/* Wait for the DPI refresh-done pulse so the previously flipped buffer is no
+ * longer being scanned, then pick the other buffer as the composition target.
+ * Caller must hold s_fb_mtx. */
+static void fb_begin_frame(void)
+{
+    if (s_vsync_sem) {
+        xSemaphoreTake(s_vsync_sem, pdMS_TO_TICKS(30));
+    }
+    s_fb_idx = 1 - s_front_fb;
+}
+
+static esp_err_t video_show_locked(const uint8_t *i420)
 {
     /* Pace to one presentation per panel refresh (~51 Hz) and always compose
      * into the back buffer (the one NOT selected for the current/next scan), so
      * PPA never overwrites a framebuffer while the DPI DMA is reading it. */
-    if (s_vsync_sem) {
-        xSemaphoreTake(s_vsync_sem, pdMS_TO_TICKS(30));
-    }
+    fb_begin_frame();
     /* A real frame made it this far: mark the stream alive and clear the
      * "no phone" banner flag so the overlay repaints clean slate. */
     s_last_video_frame_us = esp_timer_get_time();
     s_no_phone_shown = false;
-    s_fb_idx = 1 - s_front_fb;
     int64_t t0 = esp_timer_get_time();
     /* Pack the compact I420 into the 12bpp interleaved layout the PPA's YUV420
      * input expects (odd rows U Y Y, even rows V Y Y), then let the PPA do the
@@ -637,6 +660,14 @@ static esp_err_t video_show(const uint8_t *i420)
     return ESP_OK;
 }
 
+static esp_err_t video_show(const uint8_t *i420)
+{
+    if (s_fb_mtx) xSemaphoreTake(s_fb_mtx, portMAX_DELAY);
+    esp_err_t err = video_show_locked(i420);
+    if (s_fb_mtx) xSemaphoreGive(s_fb_mtx);
+    return err;
+}
+
 /* Runs on core 0: I420 slot -> RGB -> PPA scale -> DSI flip.
  * Drop queued older frames so we always render the newest picture and return
  * every stale slot to the decoder immediately; this keeps the decoder from
@@ -652,17 +683,20 @@ static void video_render_task(void *arg)
          * static-frame pause; a real USB unplug surfaces within 30 s. */
         if (xQueueReceive(s_q_filled, &slot, pdMS_TO_TICKS(30000)) != pdTRUE) {
             if (s_display_on && !s_no_phone_shown) {
-                /* No video frame for 3 s. Paint only the banner area (not the
+                /* No video frame for 30 s. Paint only the banner area (not the
                  * whole panel) into the current back buffer, then flip. We do
                  * NOT repaint on every timeout - just once, marked by
                  * s_no_phone_shown - so when the phone reconnects, the next
                  * real video frame cleanly replaces the banner without
                  * fighting us. */
-                carplay_overlay_hr(NULL);
+                if (s_fb_mtx) xSemaphoreTake(s_fb_mtx, portMAX_DELAY);
+                fb_begin_frame();
+                carplay_overlay_hr(s_fb[s_fb_idx]);
                 esp_cache_msync(s_fb[s_fb_idx], (size_t)PANEL_W * PANEL_H * 3u,
                                 ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
                 esp_lcd_panel_draw_bitmap(s_panel, 0, 0, PANEL_W, PANEL_H, s_fb[s_fb_idx]);
                 s_front_fb = s_fb_idx;
+                if (s_fb_mtx) xSemaphoreGive(s_fb_mtx);
             }
             continue;
         }
@@ -825,8 +859,8 @@ static esp_err_t video_common_start(TaskFunction_t dec_task)
     /* Decoder priority 5 on core 1 (matches P4X-TINY h264_live): above LVGL
      * (prio 4) and touch_poll (prio 2), which otherwise steal core-1 slices
      * mid-GOP. TinyUSB/USB host tasks live on core 0 so priority 5 here does
-     * not starve them. Touch prio 2 is unaffected: dec blocks on s_q_stream
-     * whenever the queue is empty (static CarPlay screen).
+     * not starve them. touch_poll shares prio 5 on core 1 so it never steals
+     * CPU from CABAC parsing during screen changes.
      * OpenH264 High Profile + CABAC decode uses a deep call stack; 8 KiB
      * overflowed the stack guard on the first frame (MCAUSE 0x1b). */
     /* The decoder's 32 KiB stack lives in PSRAM. It has to: the USB host needs
@@ -854,17 +888,16 @@ esp_err_t carplay_video_test_start(void)
 
 /* ---------------- AirPlay screen stream mode ---------------- */
 
-/* Bounded low-latency queue: /info advertises 20 fps while CABAC reconstruction
- * under heavy motion runs ~10-13 fps. Keeping a 32-AU queue let 1 second of
- * stale frames build up before OpenH264 ever saw them (touch felt "不跟手" even
- * though HID reports were <0.4 ms). Cap the queue at 8 and evict the OLDEST
- * queued AU when full; OpenH264's ERROR_CON_FRAME_COPY conceals an occasional
- * dsRefLost by repeating the last reference frame, and only asks for a fresh
- * IDR if >6 consecutive reference losses occur. The render stage also drops
- * stale I420 slots, so the picture always tracks the newest decodable frame. */
-#define STREAM_Q_DEPTH 8
-#define STREAM_KEEP_QUEUED 2
-#define STREAM_MAX_AGE_US  160000
+/* Bounded low-latency queue: /info advertises 20 fps, steady CABAC decode is
+ * ~28.7 ms/frame with headroom, so decode in order and let the render stage
+ * display the newest I420 slot. Dropping individual P-frames mid-GOP broke the
+ * H.264 reference chain (dsRefLost / "referencing pictures lost"), producing
+ * split / torn pictures whenever the screen changed. Keep enough depth to
+ * absorb short bursts, and if a drop is unavoidable, resync cleanly at the
+ * next IDR instead of feeding P-frames with a missing reference. */
+#define STREAM_Q_DEPTH 20
+#define STREAM_KEEP_QUEUED 12
+#define STREAM_MAX_AGE_US  600000
 static QueueHandle_t s_q_stream;
 static uint32_t s_feed_ok, s_feed_drop, s_evict;   /* diagnostics */
 static uint32_t s_drop_idr;               /* packets dropped while waiting for an IDR */
@@ -891,12 +924,14 @@ void carplay_video_feed(const uint8_t *annexb, size_t len)
     stream_pkt_t pkt = { .data = buf, .len = len, .feed_us = esp_timer_get_time() };
     if (xQueueSend(s_q_stream, &pkt, 0) != pdTRUE) {
         /* Queue full: evict the OLDEST queued AU (never a fresh input frame)
-         * so the decoder stays on live frames. Concealment handles the single
-         * reference gap; no decoder reset / IDR burst storm. */
+         * so the decoder stays on live frames. A dropped AU breaks the
+         * reference chain, so request a clean IDR resync instead of letting
+         * OpenH264 decode P-frames against a lost reference (torn picture). */
         stream_pkt_t stale;
         if (xQueueReceive(s_q_stream, &stale, 0) == pdTRUE) {
             free(stale.data);
             s_evict++;
+            s_need_idr = true;
             if (xQueueSend(s_q_stream, &pkt, 0) == pdTRUE) {
                 s_feed_ok++;
                 return;
@@ -1008,6 +1043,12 @@ static void video_stream_task(void *arg)
             ESP_LOGI(TAG, "  cost %ux%u mb=%u frames/s=%u recon=%u us/frame=%u us/MB=%u", \
                      s_dec_w, s_dec_h, mb, df, rwork, df ? rwork / df : 0u, \
                      (df && mb) ? rwork / df / mb : 0u); \
+            ESP_LOGI(TAG, "  render avg conv=%u ppa=%u flip=%u us shown=%u", \
+                     s_n_timed ? s_t_conv / s_n_timed : 0u, \
+                     s_n_timed ? s_t_ppa / s_n_timed : 0u, \
+                     s_n_timed ? s_t_flip / s_n_timed : 0u, \
+                     (unsigned)s_n_timed); \
+            s_t_conv = s_t_ppa = s_t_flip = s_n_timed = 0; \
             video_probe_fb(); \
             dec_us_acc = 0; dec_pkts = 0; t_report = _now; \
         } \
@@ -1023,18 +1064,28 @@ static void video_stream_task(void *arg)
          * forever, flooding the decoder with expensive IDRs and dropping
          * fps from ~20 to ~13. */
         if (s_need_idr) need_idr = true;
+        /* Desktop / NAV owns the panel: no point spending ~30-80 ms of CPU
+         * decoding H.264 frames that video_render_task will immediately drop.
+         * carplay_video_set_display(true) sets s_need_idr, so re-entering
+         * CarPlay cleanly resyncs at the next IDR. */
+        if (!s_display_on) {
+            free(pkt.data);
+            STREAM_REPORT();
+            continue;
+        }
         size_t pkt_len = pkt.len;
         bool is_idr = annexb_has_idr(pkt.data, pkt_len);
         unsigned q_now = (unsigned)uxQueueMessagesWaiting(s_q_stream);
         if (q_now > max_q) max_q = q_now;
         int64_t q_age_us = esp_timer_get_time() - pkt.feed_us;
-        /* Drop stale queued AUs instead of resetting the decoder at an IDR:
-         * IDR resync made iPhone dump a 27-frame burst that refilled the queue
-         * and caused a reset every ~1.5 s. Trimming the head keeps pre-decode
-         * backlog <= STREAM_KEEP_QUEUED AUs (~100 ms) and lets EC concealment
-         * ride out occasional reference gaps. */
+        /* Only trim under real backlog. Every dropped AU creates a frame_num
+         * gap; continuing to decode P-frames after a gap made OpenH264 lose
+         * reference pictures and splice old blocks into the new frame ("花屏 /
+         * 割裂" on screen changes). Once any AU is dropped, wait for the next
+         * IDR and reset the decoder cleanly instead. */
         if (!is_idr && (q_now >= STREAM_KEEP_QUEUED + 1 || q_age_us > STREAM_MAX_AGE_US)) {
             unsigned to_drop = q_now > STREAM_KEEP_QUEUED ? q_now - STREAM_KEEP_QUEUED : 0;
+            if (q_age_us > STREAM_MAX_AGE_US) to_drop++;
             while (to_drop--) {
                 stream_pkt_t peek;
                 if (xQueuePeek(s_q_stream, &peek, 0) != pdTRUE) break;
@@ -1045,13 +1096,17 @@ static void video_stream_task(void *arg)
                 if (xQueueReceive(s_q_stream, &stale, 0) != pdTRUE) break;
                 free(stale.data);
                 trimmed++;
+                need_idr = true;
+                s_need_idr = true;
             }
             if (q_age_us > STREAM_MAX_AGE_US * 2) {
-                /* This AU itself is >320 ms old: skip it and decode newer AUs. */
+                /* This AU itself is >800 ms old: skip it and wait for an IDR. */
                 free(pkt.data);
                 pkt.data = NULL;
                 pkt_len = 0;
                 trimmed++;
+                need_idr = true;
+                s_need_idr = true;
                 STREAM_REPORT();
                 continue;
             }
@@ -1160,6 +1215,12 @@ esp_err_t carplay_video_blit_rgb888(const uint8_t *rgb, int w, int h)
     size_t rgb_bytes = (size_t)w * h * 3;
     esp_cache_msync((void *)rgb, rgb_bytes, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
 
+    if (s_fb_mtx) xSemaphoreTake(s_fb_mtx, portMAX_DELAY);
+    /* Just like video_show(), wait for refresh-done and compose into the back
+     * buffer. Without this, a desktop<->CarPlay switch could let the PPA write
+     * into the buffer DPI DMA is scanning, showing a split / torn frame. */
+    fb_begin_frame();
+
     ppa_srm_oper_config_t srm = {
         .in = {
             .buffer = (void *)rgb,
@@ -1189,11 +1250,11 @@ esp_err_t carplay_video_blit_rgb888(const uint8_t *rgb, int w, int h)
     esp_err_t err = ppa_do_scale_rotate_mirror(s_ppa, &srm);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "desktop blit ppa failed: %s", esp_err_to_name(err));
-        return err;
+    } else {
+        err = esp_lcd_panel_draw_bitmap(s_panel, 0, 0, PANEL_W, PANEL_H, s_fb[s_fb_idx]);
+        s_front_fb = s_fb_idx;
     }
-    err = esp_lcd_panel_draw_bitmap(s_panel, 0, 0, PANEL_W, PANEL_H, s_fb[s_fb_idx]);
-    s_front_fb = s_fb_idx;
-    s_fb_idx ^= 1;
+    if (s_fb_mtx) xSemaphoreGive(s_fb_mtx);
     return err;
 }
 
@@ -1214,7 +1275,9 @@ esp_err_t carplay_video_blit_rgb888(const uint8_t *rgb, int w, int h)
 #define TOUCH_DRAG_SLOP         8       /* HID px before a tap can become a drag */
 #define TOUCH_DRAG_SLOP_US      180000  /* long press (>180ms) enables drag tracking */
 #define TOUCH_MOVE_INTERVAL_US  8000    /* cap drag reports to <=125 Hz; down/up immediate */
-#define TOUCH_POLL_MS           5
+#define TOUCH_POLL_MS           5       /* full rate while a finger is active */
+#define TOUCH_POLL_MS_IDLE      10      /* half the I2C CPU load when nobody is touching */
+#define TOUCH_FAST_TAIL_US      200000  /* stay at 5 ms for 200 ms after release */
 /* /info display space: must match tools/make_info_plist.py --w/--h. */
 #define TOUCH_HID_W             640
 #define TOUCH_HID_H             360
@@ -1244,7 +1307,8 @@ static void video_touch_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
-    ESP_LOGI(TAG, "touch: low-latency polling started (5ms, prio 8, picture %dx%d at (%d,%d) -> hid %dx%d)",
+    ESP_LOGI(TAG, "touch: low-latency polling started (%d/%dms, prio 5, picture %dx%d at (%d,%d) -> hid %dx%d)",
+             TOUCH_POLL_MS, TOUCH_POLL_MS_IDLE,
              s_img_w, s_img_h, s_img_x0, s_img_y0, TOUCH_HID_W, TOUCH_HID_H);
 
     board_touch_point_t pts[1];
@@ -1261,10 +1325,16 @@ static void video_touch_task(void *arg)
     uint32_t n_sample = 0, n_mv = 0, n_grace = 0;
     uint32_t send_us_sum = 0, send_us_max = 0, i2c_us_max = 0, loop_gap_max = 0;
     int64_t prev_loop_us = esp_timer_get_time();
+    int64_t last_active_us = 0;        /* last time a contact was seen */
     TickType_t last_wake = xTaskGetTickCount();
 
     for (;;) {
-        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(TOUCH_POLL_MS));
+        /* CPT has no INT line, so this task must poll I2C continuously. At
+         * priority 8 on core 1 a 5 ms poll (~1.2 ms I2C) stole ~24% of the
+         * H.264 decoder's CPU even when idle. Drop to 10 ms when no finger is
+         * active, and go back to 5 ms while touching (+200 ms tail). */
+        bool fast_poll = (esp_timer_get_time() - last_active_us) < TOUCH_FAST_TAIL_US;
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(fast_poll ? TOUCH_POLL_MS : TOUCH_POLL_MS_IDLE));
         const int64_t now_us = esp_timer_get_time();
         const uint32_t gap = (uint32_t)(now_us - prev_loop_us);
         if (gap > loop_gap_max) loop_gap_max = gap;
@@ -1279,6 +1349,7 @@ static void video_touch_task(void *arg)
         uint16_t raw_ly = raw_down ? pts[0].y : 0;
         bool raw_strength = raw_down && pts[0].strength;
         if (!raw_strength) raw_down = false;
+        if (raw_down || last_sent_down) last_active_us = now_us;
 
         /* Screens other than CarPlay: make sure iPhone never keeps an
          * unreleased contact, then feed LVGL. */
@@ -1430,6 +1501,10 @@ esp_err_t carplay_touch_start(void)
     /* Priority 8 (above LVGL 4 and OpenH264 parser 5 on core 1): touch sampling
      * must not be starved mid-drag by decode slices. Each poll is ~1 ms of I2C
      * every 5 ms (~20% worst case), stack stays 4 KB internal RAM. */
-    BaseType_t ok = xTaskCreatePinnedToCore(video_touch_task, "touch_poll", 4096, NULL, 8, NULL, 1);
+    /* Same priority as video_dec (5) on core 1: an 8 preempted CABAC decoding
+     * for ~1.5 ms every 5 ms (~30% of core 1) right when the screen is changing
+     * and frame rate matters most. At equal priority the 5 ms period still
+     * wakes touch promptly while decode gets the remaining CPU. */
+    BaseType_t ok = xTaskCreatePinnedToCore(video_touch_task, "touch_poll", 4096, NULL, 5, NULL, 1);
     return ok == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
 }

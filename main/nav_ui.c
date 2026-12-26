@@ -43,8 +43,13 @@ static lv_obj_t *s_dist_lbl;
 static lv_obj_t *s_speed_lbl;
 static lv_obj_t *s_time_lbl;
 static lv_obj_t *s_hr_lbl;
-static lv_obj_t *s_remain_lbl;
-static lv_obj_t *s_eta_lbl;
+/* Top-bar remaining distance / ETA: large numeric value + small unit label.
+ * Keeping units in separate 16 px labels lets 3+ digit values (123.4 / 123)
+ * fit inside the fixed column without overlapping the separators. */
+static lv_obj_t *s_remain_num_lbl;
+static lv_obj_t *s_remain_unit_lbl;
+static lv_obj_t *s_eta_num_lbl;
+static lv_obj_t *s_eta_unit_lbl;
 static lv_obj_t *s_hint_lbl;
 
 static uint16_t *s_buf;
@@ -54,6 +59,7 @@ static uint16_t *s_buf;
  * Chinese road names / hints render at the same visual size as the Latin
  * labels. s_road_lbl / s_hint_lbl use nav_cjk_28 directly. */
 LV_FONT_DECLARE(nav_cjk_28)
+LV_FONT_DECLARE(nav_heart_24)
 static lv_font_t s_font28;
 
 /* Map redraw bookkeeping. */
@@ -155,23 +161,27 @@ static void nav_ui_refresh(lv_timer_t *timer)
     }
     set_text(s_speed_lbl, sbuf);
 
-    char rbuf[24], ebuf[16];
+    char rbuf[24], runit[8], ebuf[16];
     if (has_route) {
         if (n.remain_m >= 100000) {
-            snprintf(rbuf, sizeof(rbuf), "%u km", (unsigned)(n.remain_m / 1000));
+            snprintf(rbuf, sizeof(rbuf), "%u", (unsigned)(n.remain_m / 1000));
+            snprintf(runit, sizeof(runit), "km");
         } else if (n.remain_m >= 1000) {
-            snprintf(rbuf, sizeof(rbuf), "%u.%u km", (unsigned)(n.remain_m / 1000),
+            snprintf(rbuf, sizeof(rbuf), "%u.%u", (unsigned)(n.remain_m / 1000),
                      (unsigned)((n.remain_m % 1000) / 100));
+            snprintf(runit, sizeof(runit), "km");
         } else {
-            snprintf(rbuf, sizeof(rbuf), "%u m", (unsigned)n.remain_m);
+            snprintf(rbuf, sizeof(rbuf), "%u", (unsigned)n.remain_m);
+            snprintf(runit, sizeof(runit), "m");
         }
-        snprintf(ebuf, sizeof(ebuf), "%u min", (unsigned)n.eta_min);
+        snprintf(ebuf, sizeof(ebuf), "%u", (unsigned)n.eta_min);
     } else {
-        rbuf[0] = '\0';
-        ebuf[0] = '\0';
+        rbuf[0] = '\0'; runit[0] = '\0'; ebuf[0] = '\0';
     }
-    set_text(s_remain_lbl, rbuf);
-    set_text(s_eta_lbl, ebuf);
+    set_text(s_remain_num_lbl, rbuf);
+    set_text(s_remain_unit_lbl, runit);
+    set_text(s_eta_num_lbl, ebuf);
+    set_text(s_eta_unit_lbl, has_route ? "min" : "");
 
     char tbuf[12];
     if (live) {
@@ -183,9 +193,9 @@ static void nav_ui_refresh(lv_timer_t *timer)
 
     char hbuf[16];
     if (hr.state == HR_STATE_STREAMING && hr.bpm > 0) {
-        snprintf(hbuf, sizeof(hbuf), "HR %u", (unsigned)hr.bpm);
+        snprintf(hbuf, sizeof(hbuf), "%u", (unsigned)hr.bpm);
     } else {
-        snprintf(hbuf, sizeof(hbuf), "HR --");
+        snprintf(hbuf, sizeof(hbuf), "--");
     }
     set_text(s_hr_lbl, hbuf);
 
@@ -277,6 +287,33 @@ static void make_sep(lv_obj_t *parent, int x)
     lv_obj_remove_flag(s, LV_OBJ_FLAG_CLICKABLE);
 }
 
+/* One top-bar metric = large 36 px number + small 16 px unit, bottom-aligned
+ * so the unit sits on the number's baseline instead of inflating the width. */
+static lv_obj_t *make_metric(lv_obj_t *parent, uint32_t num_color,
+                             lv_obj_t **num_out, lv_obj_t **unit_out)
+{
+    lv_obj_t *grp = lv_obj_create(parent);
+    lv_obj_set_style_bg_opa(grp, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(grp, 0, 0);
+    lv_obj_set_style_pad_all(grp, 0, 0);
+    lv_obj_remove_flag(grp, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(grp, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_flex_flow(grp, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(grp, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_END, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(grp, 3, 0);
+
+    *num_out = lv_label_create(grp);
+    lv_label_set_text(*num_out, "");
+    lv_obj_set_style_text_color(*num_out, lv_color_hex(num_color), 0);
+    lv_obj_set_style_text_font(*num_out, &lv_font_montserrat_36, 0);
+
+    *unit_out = lv_label_create(grp);
+    lv_label_set_text(*unit_out, "");
+    lv_obj_set_style_text_color(*unit_out, lv_color_hex(COL_DIM), 0);
+    lv_obj_set_style_text_font(*unit_out, &lv_font_montserrat_16, 0);
+    return grp;
+}
+
 esp_err_t nav_ui_create(lv_display_t *disp)
 {
     (void)disp;
@@ -308,7 +345,7 @@ esp_err_t nav_ui_create(lv_display_t *disp)
     lv_obj_set_style_bg_opa(top, 240, 0);
 
     /* Column geometry (measured with Montserrat 36/48 advances):
-     *   speed 136..276 | sep 286 | remain 298..578 | sep 590 |
+     *   speed 136..276 | sep 286 | remain 294..582 | sep 590 |
      *   clock 604..700 | sep 712 | HR ..846
      * Every column is a fixed box with centred content, so the separators
      * never drift when the text width changes. */
@@ -329,8 +366,8 @@ esp_err_t nav_ui_create(lv_display_t *disp)
     make_sep(top, 286);
 
     lv_obj_t *rem = lv_obj_create(top);
-    lv_obj_set_pos(rem, 298, 0);
-    lv_obj_set_size(rem, 280, TOP_H);
+    lv_obj_set_pos(rem, 294, 0);
+    lv_obj_set_size(rem, 288, TOP_H);
     lv_obj_set_style_bg_opa(rem, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(rem, 0, 0);
     lv_obj_set_style_pad_all(rem, 0, 0);
@@ -340,15 +377,8 @@ esp_err_t nav_ui_create(lv_display_t *disp)
     lv_obj_set_flex_align(rem, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
     lv_obj_set_style_pad_column(rem, 14, 0);
 
-    s_remain_lbl = lv_label_create(rem);
-    lv_label_set_text(s_remain_lbl, "");
-    lv_obj_set_style_text_color(s_remain_lbl, lv_color_hex(COL_TEXT), 0);
-    lv_obj_set_style_text_font(s_remain_lbl, &lv_font_montserrat_36, 0);
-
-    s_eta_lbl = lv_label_create(rem);
-    lv_label_set_text(s_eta_lbl, "");
-    lv_obj_set_style_text_color(s_eta_lbl, lv_color_hex(COL_DIM), 0);
-    lv_obj_set_style_text_font(s_eta_lbl, &lv_font_montserrat_36, 0);
+    make_metric(rem, COL_TEXT, &s_remain_num_lbl, &s_remain_unit_lbl);
+    make_metric(rem, COL_DIM,  &s_eta_num_lbl,    &s_eta_unit_lbl);
 
     make_sep(top, 590);
 
@@ -362,11 +392,30 @@ esp_err_t nav_ui_create(lv_display_t *disp)
 
     make_sep(top, 712);
 
-    s_hr_lbl = lv_label_create(top);
-    lv_label_set_text(s_hr_lbl, "HR --");
+    /* Red heart glyph from the 24 px nav_heart_24 font (same text-rendering
+     * path as every other label, so no image decoder dependency) + the largest
+     * available 48 px BPM digits, centred together in the right-hand column. */
+    lv_obj_t *hr_grp = lv_obj_create(top);
+    lv_obj_set_pos(hr_grp, 714, 0);
+    lv_obj_set_size(hr_grp, 132, TOP_H);
+    lv_obj_set_style_bg_opa(hr_grp, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(hr_grp, 0, 0);
+    lv_obj_set_style_pad_all(hr_grp, 0, 0);
+    lv_obj_remove_flag(hr_grp, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(hr_grp, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_flex_flow(hr_grp, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(hr_grp, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(hr_grp, 4, 0);
+
+    lv_obj_t *heart = lv_label_create(hr_grp);
+    lv_label_set_text(heart, "♥");
+    lv_obj_set_style_text_color(heart, lv_color_hex(COL_HR), 0);
+    lv_obj_set_style_text_font(heart, &nav_heart_24, 0);
+
+    s_hr_lbl = lv_label_create(hr_grp);
+    lv_label_set_text(s_hr_lbl, "--");
     lv_obj_set_style_text_color(s_hr_lbl, lv_color_hex(COL_HR), 0);
-    lv_obj_set_style_text_font(s_hr_lbl, &lv_font_montserrat_36, 0);
-    lv_obj_align(s_hr_lbl, LV_ALIGN_RIGHT_MID, -8, 0);
+    lv_obj_set_style_text_font(s_hr_lbl, &lv_font_montserrat_48, 0);
 
     /* Turn HUD card (left, below the top bar). */
     lv_obj_t *card = make_panel(s_scr, 16, TOP_H + 12, 224, 252, 22, 2);
