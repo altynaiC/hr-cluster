@@ -1,0 +1,157 @@
+# ---------------------------------------------------------------------------
+# Target / memory layout (ESP32-P4-Function-EV-Board V7: 16 MB flash,
+# hex PSRAM @200 MHz - the MIPI-DSI frame buffers only fit in PSRAM)
+# ---------------------------------------------------------------------------
+CONFIG_IDF_TARGET="esp32p4"
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_HEX=y
+CONFIG_SPIRAM_SPEED_200M=y
+CONFIG_SPIRAM_USE_MALLOC=y
+# Internal RAM is only ~228 KB and must stay free for things that strictly need
+# it (BLE VHCI command buffers via hosted_malloc_align, I2C/DMA drivers, task
+# stacks). With ALWAYSINTERNAL=16384 every <=16 KB malloc from OpenH264 /
+# mbedTLS / lwIP was forced into internal RAM once the video stream started,
+# dropping heap_int to ~2 KB -> NimBLE failed to malloc HCI LE Create Connection
+# (hr broadcasts visible but never connected) and touch got sluggish. Let plain
+# malloc() prefer PSRAM (32 MB) instead; reserve stays for DMA/internal allocs.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=0
+CONFIG_SPIRAM_MEMTEST=y
+
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+CONFIG_FREERTOS_HZ=1000
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# ---------------------------------------------------------------------------
+# Bluetooth: NimBLE host on the P4, controller runs on the ESP32-C6 and is
+# reached through a VHCI that ESP-Hosted multiplexes over SDIO.
+# ---------------------------------------------------------------------------
+CONFIG_BT_ENABLED=y
+CONFIG_BT_CONTROLLER_DISABLED=y
+CONFIG_BT_BLUEDROID_ENABLED=n
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_TRANSPORT_UART=n
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
+CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
+CONFIG_BT_NIMBLE_ROLE_BROADCASTER=n
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=2
+CONFIG_BT_NIMBLE_HOST_ALLOW_CONNECT_WITH_SCAN=y
+CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=247
+CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
+CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=32
+
+# ---------------------------------------------------------------------------
+# ESP-Hosted: SDIO host on the pins this board wires to the on-board C6
+# (CMD19 / CLK18 / D0-D3=14..17 / reset 54 are the ESP32-P4 defaults here)
+# ---------------------------------------------------------------------------
+CONFIG_ESP_HOSTED_ENABLED=y
+CONFIG_ESP_HOSTED_CP_TARGET_ESP32C6=y
+CONFIG_ESP_HOSTED_P4_DEV_BOARD_NONE=y
+CONFIG_ESP_HOSTED_SDIO_HOST_INTERFACE=y
+CONFIG_ESP_HOSTED_SDIO_SLOT_1=y
+CONFIG_ESP_HOSTED_SDIO_4_BIT_BUS=y
+CONFIG_ESP_HOSTED_SDIO_CLOCK_FREQ_KHZ=40000
+CONFIG_ESP_HOSTED_SDIO_GPIO_RESET_SLAVE=54
+CONFIG_ESP_HOSTED_SDIO_RESET_ACTIVE_HIGH=y
+CONFIG_ESP_HOSTED_SDIO_RESET_DELAY_MS=1500
+CONFIG_ESP_HOSTED_SDIO_OPTIMIZATION_RX_STREAMING_MODE=y
+CONFIG_ESP_HOSTED_TRANSPORT_RESTART_ON_FAILURE=y
+# BLE VHCI HCI command/ACL buffers go through hosted_malloc_align(); on P4 GDMA
+# can reach PSRAM, so let those buffers prefer PSRAM DMA to preserve internal
+# DMA RAM for things that cannot use PSRAM (vchl alloc failures -> BLE connect).
+CONFIG_ESP_HOSTED_MEMPOOL_PREFER_SPIRAM=y
+
+# Bluetooth over the same SDIO link
+CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE=y
+CONFIG_ESP_HOSTED_NIMBLE_HCI_VHCI=y
+
+# Hosted needs the Wi-Fi Remote component to declare the co-processor target
+CONFIG_ESP_WIFI_REMOTE_LIBRARY_HOSTED=y
+
+# ---------------------------------------------------------------------------
+# LVGL 9 - 480x854 portrait, RGB888 frame buffers owned by the DSI panel
+# ---------------------------------------------------------------------------
+CONFIG_LV_CONF_SKIP=y
+CONFIG_LV_COLOR_DEPTH_24=y
+CONFIG_LV_MEM_SIZE_KILOBYTES=128
+CONFIG_LV_DEF_REFR_PERIOD=33
+CONFIG_LV_FONT_MONTSERRAT_14=y
+CONFIG_LV_FONT_MONTSERRAT_16=y
+CONFIG_LV_FONT_MONTSERRAT_28=y
+CONFIG_LV_FONT_MONTSERRAT_48=y
+CONFIG_LV_FONT_DEFAULT_MONTSERRAT_16=y
+CONFIG_LV_USE_ARC=y
+CONFIG_LV_USE_LABEL=y
+CONFIG_LV_USE_CHART=y
+CONFIG_LV_USE_SPAN=n
+CONFIG_LV_USE_OBJ_PROPERTY=n
+
+# ---------------------------------------------------------------------------
+# CarPlay Phase 2 - USB role on the OTG HS controller (Type-C device socket
+# and Type-A host socket share it; only one can be used at a time).
+# Task #4 milestone 4.1: HOST mode (P4 = host, iPhone = device on Type-A).
+# Switch back to the PC NCM test device by setting CARPLAY_USB_DEVICE=y and
+# CARPLAY_USB_HOST=n (they are mutually exclusive).
+# ---------------------------------------------------------------------------
+CONFIG_CARPLAY_USB_HOST=y
+CONFIG_USB_HOST_ENABLE_ENUM_FILTER_CALLBACK=y
+CONFIG_USB_HOST_CONTROL_TRANSFER_MAX_SIZE=512
+CONFIG_LWIP_DHCPS=y
+# Unique serial forces Windows to re-enumerate and read the MS OS 2.0 descriptors
+CONFIG_TINYUSB_DESC_SERIAL_STRING="CARPLAY02"
+
+# Task #3 bring-up: H.264 SW decode -> PPA -> DSI test mode (temporarily replaces the HR UI)
+CONFIG_CARPLAY_VIDEO_TEST=y
+# esp_h264: dual-task decoder (core 1, priority 17) is ~40% faster than mono task on P4
+CONFIG_ESP_H264_DECODER_IRAM=y
+CONFIG_ESP_H264_DUAL_TASK=y
+CONFIG_ESP_H264_DUAL_TASK_CORE=1
+CONFIG_ESP_H264_DUAL_TASK_PRIORITY=17
+
+# ---------------------------------------------------------------------------
+# OpenH264 software decode throughput (matches cp4x sdkconfig.defaults).
+# The decoder reads macroblock arrays, reference frames and code in long
+# sequential runs from PSRAM; a bigger L2 cache with 128 B lines and XIP from
+# PSRAM cut decode time on cp4x by ~15% + ~11% respectively.
+# ---------------------------------------------------------------------------
+CONFIG_CACHE_L2_CACHE_LINE_128B=y
+CONFIG_CACHE_L2_CACHE_256KB=y
+CONFIG_SPIRAM_XIP_FROM_PSRAM=y
+
+# ---------------------------------------------------------------------------
+# Task watchdog: the H.264 reconstruction task runs at priority 6 on core 0
+# (above the USB/NCM/AirPlay tasks at 5) because the parser on core 1 blocks
+# on it for every macroblock. That keeps IDLE0 from ever being scheduled, so
+# the idle-task watchdog fires every 5 s while decoding. The decoder's own
+# health is tracked by the video_test report (err / resets / recon_wait), so
+# monitor only IDLE1.
+# ---------------------------------------------------------------------------
+CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=n
+CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=y
+
+# BLE client shares the chip with the CarPlay USB stack and the LVGL desktop.
+# Its allocations come from PSRAM so internal RAM stays available for the USB
+# host DMA transfer buffers (usbmux_stream_start fails with ESP_ERR_NO_MEM otherwise).
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+
+# USB-DWC EP descriptor lists come from PSRAM so claiming the NCM bulk EPs does
+# not fail with "EP Alloc error: ESP_ERR_NO_MEM" once BLE/LVGL/USBMUX have
+# fragmented internal DMA RAM. USBMUX bulk segments are 8 KiB (see
+# main/usbmux_stream.c). The display tear/snow seen earlier was a frame-buffer
+# geometry mismatch between LVGL (854x480 + MADCTL=0x60) and carplay_video.c
+# (480x854 + PPA 90 rotation), NOT this Kconfig.
+CONFIG_USB_HOST_DWC_DMA_CAP_MEMORY_IN_PSRAM=y
+
+# Software AES: internal DMA RAM is tightly budgeted by USB Host transfers
+# (USBMUX + NCM); hardware AES DMA needs a contiguous internal DMA block and
+# fails with "esp-aes: Failed to allocate memory" during AirPlay /auth-setup.
+CONFIG_MBEDTLS_HARDWARE_AES=n
+CONFIG_LV_USE_FONT_COMPRESSED=y
+CONFIG_LV_FONT_MONTSERRAT_36=y

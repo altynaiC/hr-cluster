@@ -1,0 +1,36 @@
+; Extension INF for ESP32-P4 CarPlay USB Device (CDC-NCM function, MI_02).
+; Uses Windows inbox usbncm.inf (UsbNcm.sys, Microsoft signed).
+; Intended for Device Manager -> Update Driver -> Have Disk installation.
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=Net
+ClassGUID={4d36e972-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+DriverVer = 12/24/2026,1.0.0.0
+
+[Manufacturer]
+%ProviderName%=Standard,NTamd64
+
+[Standard.NTamd64]
+%UsbNcm.DeviceDesc%=UsbNcm_Device, USB\VID_303A&PID_4001&MI_02
+%UsbNcm.DeviceDesc%=UsbNcm_Device, USB\Class_02&SubClass_0d&Prot_00
+
+[UsbNcm_Device.NT]
+Include=usbncm.inf
+Needs=UsbNcm_Device.NT
+
+[UsbNcm_Device.NT.Services]
+Include=usbncm.inf
+Needs=UsbNcm_Device.NT.Services
+
+[UsbNcm_Device.NT.Wdf]
+Include=usbncm.inf
+Needs=UsbNcm_Device.NT.Wdf
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[Strings]
+ProviderName="CarPlay Dev"
+UsbNcm.DeviceDesc="UsbNcm Host Device"
